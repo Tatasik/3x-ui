@@ -34,7 +34,7 @@ export default function ConnectionsCard({
   );
 
   return (
-    <Card hoverable styles={{ body: { padding: 0 } }}>
+    <Card hoverable className="ov-wide-card" styles={{ body: { padding: 0 } }}>
       <div className="ov-wide-head ov-wide-head-stack">
         <div className="ov-kicker">{t('pages.index.connectionCount')}</div>
         <div className="ov-conn-total">
