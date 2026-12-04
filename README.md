@@ -28,6 +28,9 @@
 
 </div>
 
+> [!NOTE]
+> **Ревью кода в этом репозитории:** pull request-ы автоматически проверяет AI-ревьюер [CodeRabbit](https://github.com/apps/coderabbitai) (GitHub App, конфигурация — `.coderabbit.yaml`, управление — комментариями `@coderabbitai` в PR). Унаследованные от апстрима Claude-workflow (`claude-pr-review`, `claude-issue-analyst`) **удалены**: секрет `CLAUDE_CODE_OAUTH_TOKEN` в форке не настраивался, и они падали при каждом запуске. Команды `@claude review` / `@claude analyze` больше не действуют.
+
 ---
 
 ## 🎁 Что добавлено
