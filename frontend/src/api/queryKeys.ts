@@ -2,11 +2,13 @@ export const keys = {
   sponsors: () => ['sponsors'] as const,
   server: {
     status: () => ['server', 'status'] as const,
+    networkInterfaces: () => ['server', 'networkInterfaces'] as const,
     fail2banStatus: () => ['server', 'fail2banStatus'] as const,
   },
   nodes: {
     root: () => ['nodes'] as const,
     list: () => ['nodes', 'list'] as const,
+    overview: () => ['nodes', 'overview'] as const,
   },
   hosts: {
     root: () => ['hosts'] as const,
@@ -35,11 +37,13 @@ export const keys = {
     root: () => ['clients'] as const,
     list: (params: unknown) => ['clients', 'list', params] as const,
     all: () => ['clients', 'all'] as const,
+    userSuggestions: (search: string | null) => ['clients', 'userSuggestions', search] as const,
     onlines: () => ['clients', 'onlines'] as const,
     onlinesByGuid: () => ['clients', 'onlinesByGuid'] as const,
     activeInbounds: () => ['clients', 'activeInbounds'] as const,
     lastOnline: () => ['clients', 'lastOnline'] as const,
     groups: () => ['clients', 'groups'] as const,
+    usageHistory: (email: string) => ['clients', 'usageHistory', email] as const,
   },
   xray: {
     root: () => ['xray'] as const,

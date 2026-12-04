@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -25,11 +27,16 @@ type LocalDeps struct {
 	APIPort          func() int
 	SetNeedRestart   func()
 	RequestReconcile func()
+	// InboundApplied and InboundRemoved report what an op changed in the running core,
+	// so the config snapshot a reconcile diffs against stays true.
+	InboundApplied func(*xray.InboundConfig)
+	InboundRemoved func(tag string)
 }
 
 type Local struct {
-	deps LocalDeps
-	mu   sync.Mutex
+	deps            LocalDeps
+	mu              sync.Mutex
+	credentialEpoch atomic.Uint64
 }
 
 func NewLocal(deps LocalDeps) *Local {
@@ -41,7 +48,12 @@ func (l *Local) Name() string { return "local" }
 func (l *Local) withAPI(fn func(api *xray.XrayAPI) error) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.credentialEpoch.Add(1)
+	defer l.credentialEpoch.Add(1)
+	return l.withLockedAPI(fn)
+}
 
+func (l *Local) withLockedAPI(fn func(api *xray.XrayAPI) error) error {
 	port := l.deps.APIPort()
 	if port <= 0 {
 		return errors.New("local xray is not running")
@@ -62,6 +74,17 @@ func (l *Local) withAPI(fn func(api *xray.XrayAPI) error) error {
 		return err
 	}
 	return fn(api)
+}
+
+// ClientCredentialEpoch snapshots the core and sidecar mutation counters.
+func (l *Local) ClientCredentialEpoch() [5]uint64 {
+	return [5]uint64{
+		l.credentialEpoch.Load(),
+		tuic.GetManager().CredentialEpoch(),
+		mtproto.GetManager().CredentialEpoch(),
+		amneziawgnet.GetManager().CredentialEpoch(),
+		amneziawgkern.GetManager().CredentialEpoch(),
+	}
 }
 
 func (l *Local) AddInbound(_ context.Context, ib *model.Inbound) error {
@@ -99,13 +122,32 @@ func (l *Local) AddInbound(_ context.Context, ib *model.Inbound) error {
 		}
 		return err
 	}
+	config := ib.GenXrayInboundConfig()
+	body, err := json.MarshalIndent(config, "", "  ")
+	if err != nil {
+		return err
+	}
+	err = l.withAPI(func(api *xray.XrayAPI) error {
+		return api.AddInbound(body)
+	})
+	if err == nil && l.deps.InboundApplied != nil {
+		l.deps.InboundApplied(config)
+	}
+	return err
+}
+
+// CheckAddInbound reports why AddInbound could not hand ib to the core, without
+// touching the core: a replace asks it before removing the handler that still serves.
+func (l *Local) CheckAddInbound(ib *model.Inbound) error {
+	switch ib.Protocol {
+	case model.MTProto, model.AmneziaWG, model.TUIC:
+		return nil
+	}
 	body, err := json.MarshalIndent(ib.GenXrayInboundConfig(), "", "  ")
 	if err != nil {
 		return err
 	}
-	return l.withAPI(func(api *xray.XrayAPI) error {
-		return api.AddInbound(body)
-	})
+	return xray.CheckAddInbound(body)
 }
 
 func (l *Local) DelInbound(_ context.Context, ib *model.Inbound) error {
@@ -130,9 +172,13 @@ func (l *Local) DelInbound(_ context.Context, ib *model.Inbound) error {
 		}
 		return nil
 	}
-	return l.withAPI(func(api *xray.XrayAPI) error {
+	err := l.withAPI(func(api *xray.XrayAPI) error {
 		return api.DelInbound(ib.Tag)
 	})
+	if err == nil && l.deps.InboundRemoved != nil {
+		l.deps.InboundRemoved(ib.Tag)
+	}
+	return err
 }
 
 func (l *Local) UpdateInbound(ctx context.Context, oldIb, newIb *model.Inbound) error {
@@ -284,6 +330,35 @@ func (l *Local) AddUser(_ context.Context, ib *model.Inbound, userMap map[string
 		return nil
 	}
 	return l.withAPI(func(api *xray.XrayAPI) error {
+		if ib.Protocol == model.WireGuard {
+			if keepAlive, ok := userMap["keepAlive"].(string); ok {
+				userMap = maps.Clone(userMap)
+				delete(userMap, "keepAlive")
+				if keepAlive != "" {
+					value := model.KeepAliveValue(keepAlive)
+					if err := value.Validate(false); err != nil {
+						return err
+					}
+					userMap["keepAlive"] = value.Seconds()
+				}
+			}
+			data, err := json.Marshal(userMap)
+			if err != nil {
+				return err
+			}
+			var client model.Client
+			if err := json.Unmarshal(data, &client); err != nil {
+				return err
+			}
+			for _, peer := range model.WireguardClients(client) {
+				user := model.WireguardPeerFromClient(peer)
+				user["keepAlive"] = wgKeepAlive(peer.KeepAliveSeconds())
+				if err := api.AddUser(string(ib.Protocol), ib.Tag, user); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		return api.AddUser(string(ib.Protocol), ib.Tag, userMap)
 	})
 }
@@ -299,68 +374,110 @@ func (l *Local) RemoveUser(_ context.Context, ib *model.Inbound, email string) e
 		return nil
 	}
 	return l.withAPI(func(api *xray.XrayAPI) error {
+		if ib.Protocol == model.WireGuard {
+			return api.RemoveWireguardUsers(ib.Tag, email)
+		}
 		return api.RemoveUser(ib.Tag, email)
 	})
 }
 
-func (l *Local) AddClient(ctx context.Context, ib *model.Inbound, client model.Client) error {
+func (l *Local) AddClient(ctx context.Context, ib *model.Inbound, client model.Client) (ClientApplyResult, error) {
 	if !client.Enable {
-		return nil
+		return ClientApplyResult{}, nil
 	}
 	user := map[string]any{
-		"email":        client.Email,
-		"id":           client.ID,
-		"security":     client.Security,
-		"flow":         client.Flow,
-		"auth":         client.Auth,
-		"password":     client.Password,
-		"publicKey":    client.PublicKey,
-		"allowedIPs":   client.AllowedIPs,
-		"preSharedKey": client.PreSharedKey,
-		"keepAlive":    wgKeepAlive(client.KeepAliveSeconds()),
+		"email":            client.Email,
+		"id":               client.ID,
+		"security":         client.Security,
+		"flow":             client.Flow,
+		"auth":             client.Auth,
+		"password":         client.Password,
+		"publicKey":        client.PublicKey,
+		"allowedIPs":       client.AllowedIPs,
+		"preSharedKey":     client.PreSharedKey,
+		"keepAlive":        wgKeepAlive(client.KeepAliveSeconds()),
+		"wireguardDevices": client.WireguardDevices,
 	}
-	return l.AddUser(ctx, ib, user)
+	return ClientApplyResult{}, l.AddUser(ctx, ib, user)
 }
 
-func (l *Local) DeleteUser(ctx context.Context, ib *model.Inbound, email string) error {
+func (l *Local) DeleteUser(ctx context.Context, ib *model.Inbound, email string) (ClientApplyResult, error) {
 	if email == "" {
-		return nil
+		return ClientApplyResult{}, nil
 	}
 	if err := l.RemoveUser(ctx, ib, email); err != nil {
 		if strings.Contains(err.Error(), "not found") {
-			return nil
+			return ClientApplyResult{}, nil
 		}
-		return err
+		return ClientApplyResult{}, err
 	}
-	return nil
+	return ClientApplyResult{}, nil
 }
 
-func (l *Local) DeleteClient(context.Context, string) error {
-	return nil
+func (l *Local) DeleteClient(context.Context, string) (ClientApplyResult, error) {
+	return ClientApplyResult{}, nil
 }
 
-func (l *Local) UpdateUser(ctx context.Context, ib *model.Inbound, oldEmail string, payload model.Client) error {
+// RemoveBoundVLESSRemnants keeps the live identity check and removal in one core mutation turn.
+func (l *Local) RemoveBoundVLESSRemnants(ctx context.Context, email, id string, requireDetached func() error) error {
+	if !l.mu.TryLock() {
+		return DeleteInventoryUnavailable
+	}
+	defer l.mu.Unlock()
+	l.credentialEpoch.Add(1)
+	defer l.credentialEpoch.Add(1)
+	return l.withLockedAPI(func(api *xray.XrayAPI) error {
+		return api.RemoveBoundVLESSUsers(ctx, email, id, requireDetached)
+	})
+}
+
+// VerifyClientAbsent checks the target against runtime credential inventories.
+func (l *Local) VerifyClientAbsent(ctx context.Context, email string) (bool, error) {
+	if tuic.GetManager().HasClient(email) || amneziawgnet.GetManager().HasClient(email) {
+		return false, nil
+	}
+	if present, known := mtproto.GetManager().ClientPresence(email); !known {
+		return false, errors.New("MTProto runtime inventory is still initializing")
+	} else if present {
+		return false, nil
+	}
+	if present, err := amneziawgkern.GetManager().HasClient(ctx, email); err != nil || present {
+		return false, err
+	}
+	var present bool
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	err := l.withLockedAPI(func(api *xray.XrayAPI) error {
+		var err error
+		present, err = api.HasInboundUser(ctx, email)
+		return err
+	})
+	return !present && err == nil, err
+}
+
+func (l *Local) UpdateUser(ctx context.Context, ib *model.Inbound, oldEmail string, payload model.Client) (ClientApplyResult, error) {
 	if oldEmail != "" {
 		if err := l.RemoveUser(ctx, ib, oldEmail); err != nil && !strings.Contains(err.Error(), "not found") {
-			return err
+			return ClientApplyResult{}, err
 		}
 	}
 	if !payload.Enable {
-		return nil
+		return ClientApplyResult{}, nil
 	}
 	user := map[string]any{
-		"email":        payload.Email,
-		"id":           payload.ID,
-		"security":     payload.Security,
-		"flow":         payload.Flow,
-		"auth":         payload.Auth,
-		"password":     payload.Password,
-		"publicKey":    payload.PublicKey,
-		"allowedIPs":   payload.AllowedIPs,
-		"preSharedKey": payload.PreSharedKey,
-		"keepAlive":    wgKeepAlive(payload.KeepAliveSeconds()),
+		"email":            payload.Email,
+		"id":               payload.ID,
+		"security":         payload.Security,
+		"flow":             payload.Flow,
+		"auth":             payload.Auth,
+		"password":         payload.Password,
+		"publicKey":        payload.PublicKey,
+		"allowedIPs":       payload.AllowedIPs,
+		"preSharedKey":     payload.PreSharedKey,
+		"keepAlive":        wgKeepAlive(payload.KeepAliveSeconds()),
+		"wireguardDevices": payload.WireguardDevices,
 	}
-	return l.AddUser(ctx, ib, user)
+	return ClientApplyResult{}, l.AddUser(ctx, ib, user)
 }
 
 func wgKeepAlive(seconds int) string {

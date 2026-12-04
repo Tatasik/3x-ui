@@ -3,7 +3,9 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tansta
 
 import { HttpUtil, Msg } from '@/utils';
 import { parseMsg } from '@/utils/zodValidate';
+import type { GroupBulkScope, GroupClientSelection } from '@/api/groupClients';
 import { keys } from '@/api/queryKeys';
+import { clientManagementPath } from '@/api/client-management';
 import { markLocalInvalidate } from '@/api/invalidationTracker';
 import {
   ClientHydrateSchema,
@@ -33,16 +35,10 @@ import {
 } from '@/schemas/client';
 import { DefaultsPayloadSchema } from '@/schemas/defaults';
 import { TRAFFIC_POLL_INTERVAL_S } from '@/lib/traffic/poll-interval';
+import { ExternalLinksAppendSchema, type ExternalLinkInput } from '@/schemas/external-link';
 
 // One row sent to POST /clients/:email/externalLinks.
-export type ExternalLinkInput = {
-  kind: 'link' | 'subscription';
-  value: string;
-  remark: string;
-  enable: boolean;
-  expiryTime: number;
-  namePrefix: string;
-};
+export type { ExternalLinkInput } from '@/schemas/external-link';
 
 export type { ClientRecord, ClientTraffic, ClientsSummary, InboundOption, ExternalLink };
 
@@ -98,7 +94,7 @@ export interface ClientSpeedEntry {
   down: number;
 }
 
-type ClientSpeedSource = 'xray' | 'tuic';
+type ClientSpeedSource = 'xray' | 'tuic' | 'node';
 
 type ClientStatRow = ClientTraffic & { email?: string };
 
@@ -305,7 +301,11 @@ export function useClients(options: UseClientsOptions = {}) {
     Partial<Record<ClientSpeedSource, Record<string, ClientSpeedEntry>>>
   >({});
   const clientSpeedExpiryTimers = useRef<Partial<Record<ClientSpeedSource, number>>>({});
-  const clientSpeedSourceVersions = useRef<Record<ClientSpeedSource, number>>({ xray: 0, tuic: 0 });
+  const clientSpeedSourceVersions = useRef<Record<ClientSpeedSource, number>>({
+    xray: 0,
+    tuic: 0,
+    node: 0,
+  });
   const clientSpeed = useMemo(() => {
     const combined: Record<string, ClientSpeedEntry> = {};
     for (const source of Object.values(clientSpeedBySource)) {
@@ -343,7 +343,7 @@ export function useClients(options: UseClientsOptions = {}) {
 
   const hydrate = useCallback(async (email: string): Promise<ClientHydrate | null> => {
     if (!email) return null;
-    const msg = await HttpUtil.get(`/panel/api/clients/get/${encodeURIComponent(email)}`);
+    const msg = await HttpUtil.get(clientManagementPath('get', email));
     if (!msg?.success || !msg.obj) return null;
     const validated = parseMsg(msg, ClientHydrateSchema, 'clients/get');
     return validated.obj;
@@ -358,15 +358,16 @@ export function useClients(options: UseClientsOptions = {}) {
   });
 
   const bulkAddToGroupMut = useMutation({
-    mutationFn: (body: { emails: string[]; group: string }) =>
-      HttpUtil.post('/panel/api/clients/groups/bulkAdd', body, JSON_HEADERS),
+    mutationFn: (
+      body: ({ emails: string[] } | { selection: GroupClientSelection }) & { group: string },
+    ) => HttpUtil.post('/panel/api/clients/groups/bulkAdd', body, JSON_HEADERS),
     onSuccess: (msg) => {
       if (msg?.success) invalidateAll();
     },
   });
 
   const bulkRemoveFromGroupMut = useMutation({
-    mutationFn: (body: { emails: string[] }) =>
+    mutationFn: (body: { emails: string[] } | { group: string; selection: GroupClientSelection }) =>
       HttpUtil.post('/panel/api/clients/groups/bulkRemove', body, JSON_HEADERS),
     onSuccess: (msg) => {
       if (msg?.success) invalidateAll();
@@ -375,7 +376,7 @@ export function useClients(options: UseClientsOptions = {}) {
 
   const updateMut = useMutation({
     mutationFn: ({ email, client }: { email: string; client: unknown }) =>
-      HttpUtil.post(`/panel/api/clients/update/${encodeURIComponent(email)}`, client, JSON_HEADERS),
+      HttpUtil.post(clientManagementPath('update', email), client, JSON_HEADERS),
     onSuccess: (msg) => {
       if (msg?.success) invalidateAll();
     },
@@ -383,9 +384,8 @@ export function useClients(options: UseClientsOptions = {}) {
 
   const removeMut = useMutation({
     mutationFn: ({ email, keepTraffic }: { email: string; keepTraffic?: boolean }) => {
-      const url = keepTraffic
-        ? `/panel/api/clients/del/${encodeURIComponent(email)}?keepTraffic=1`
-        : `/panel/api/clients/del/${encodeURIComponent(email)}`;
+      let url = clientManagementPath('del', email);
+      if (keepTraffic) url += `${url.includes('?') ? '&' : '?'}keepTraffic=1`;
       return HttpUtil.post(url);
     },
     onSuccess: (msg) => {
@@ -394,10 +394,9 @@ export function useClients(options: UseClientsOptions = {}) {
   });
 
   const bulkDeleteMut = useMutation({
-    mutationFn: async (payload: {
-      emails: string[];
-      keepTraffic?: boolean;
-    }): Promise<Msg<BulkDeleteResult>> => {
+    mutationFn: async (
+      payload: ({ emails: string[] } | GroupBulkScope) & { keepTraffic?: boolean },
+    ): Promise<Msg<BulkDeleteResult>> => {
       const raw = await HttpUtil.post('/panel/api/clients/bulkDel', payload, JSON_HEADERS);
       return parseMsg(raw, BulkDeleteResultSchema, 'clients/bulkDel');
     },
@@ -417,14 +416,17 @@ export function useClients(options: UseClientsOptions = {}) {
   });
 
   const bulkAdjustMut = useMutation({
-    mutationFn: async (payload: {
-      emails: string[];
-      addDays: number;
-      addBytes: number;
-      flow?: string;
-      limitHwid?: number | null;
-      adTag?: string;
-    }): Promise<Msg<BulkAdjustResult>> => {
+    mutationFn: async (
+      payload: ({ emails: string[] } | GroupBulkScope) & {
+        addDays: number;
+        addBytes: number;
+        flow?: string;
+        limitHwid?: number | null;
+        adTag?: string;
+        externalLinks?: ExternalLinkInput[];
+      },
+    ): Promise<Msg<BulkAdjustResult>> => {
+      if (payload.externalLinks !== undefined) await ExternalLinksAppendSchema.parseAsync(payload);
       const raw = await HttpUtil.post('/panel/api/clients/bulkAdjust', payload, JSON_HEADERS);
       return parseMsg(raw, BulkAdjustResultSchema, 'clients/bulkAdjust');
     },
@@ -576,10 +578,13 @@ export function useClients(options: UseClientsOptions = {}) {
     [removeMut],
   );
   const bulkDelete = useCallback(
-    (emails: string[], keepTraffic = false) => {
-      if (!Array.isArray(emails) || emails.length === 0)
+    (scope: string[] | GroupBulkScope, keepTraffic = false) => {
+      if (Array.isArray(scope) && scope.length === 0)
         return Promise.resolve(null as unknown as Msg<BulkDeleteResult>);
-      return bulkDeleteMut.mutateAsync({ emails, keepTraffic });
+      return bulkDeleteMut.mutateAsync({
+        ...(Array.isArray(scope) ? { emails: scope } : scope),
+        keepTraffic,
+      });
     },
     [bulkDeleteMut],
   );
@@ -593,15 +598,24 @@ export function useClients(options: UseClientsOptions = {}) {
   );
   const bulkAdjust = useCallback(
     (
-      emails: string[],
+      scope: string[] | GroupBulkScope,
       addDays: number,
       addBytes: number,
       flow = '',
       limitHwid?: number | null,
       adTag?: string,
+      externalLinks?: ExternalLinkInput[],
     ) => {
-      if (!Array.isArray(emails) || emails.length === 0) return Promise.resolve(null);
-      return bulkAdjustMut.mutateAsync({ emails, addDays, addBytes, flow, limitHwid, adTag });
+      if (Array.isArray(scope) && scope.length === 0) return Promise.resolve(null);
+      return bulkAdjustMut.mutateAsync({
+        ...(Array.isArray(scope) ? { emails: scope } : scope),
+        addDays,
+        addBytes,
+        flow,
+        limitHwid,
+        adTag,
+        externalLinks,
+      });
     },
     [bulkAdjustMut],
   );
@@ -622,16 +636,19 @@ export function useClients(options: UseClientsOptions = {}) {
     [bulkSetEnableMut],
   );
   const bulkAddToGroup = useCallback(
-    (emails: string[], group: string) => {
-      if (!Array.isArray(emails) || emails.length === 0) return Promise.resolve(null);
-      return bulkAddToGroupMut.mutateAsync({ emails, group });
+    (scope: string[] | GroupClientSelection, group: string) => {
+      if (Array.isArray(scope) && scope.length === 0) return Promise.resolve(null);
+      return bulkAddToGroupMut.mutateAsync({
+        ...(Array.isArray(scope) ? { emails: scope } : { selection: scope }),
+        group,
+      });
     },
     [bulkAddToGroupMut],
   );
   const bulkRemoveFromGroup = useCallback(
-    (emails: string[]) => {
-      if (!Array.isArray(emails) || emails.length === 0) return Promise.resolve(null);
-      return bulkRemoveFromGroupMut.mutateAsync({ emails });
+    (scope: string[] | { group: string; selection: GroupClientSelection }) => {
+      if (Array.isArray(scope) && scope.length === 0) return Promise.resolve(null);
+      return bulkRemoveFromGroupMut.mutateAsync(Array.isArray(scope) ? { emails: scope } : scope);
     },
     [bulkRemoveFromGroupMut],
   );
@@ -751,7 +768,7 @@ export function useClients(options: UseClientsOptions = {}) {
       const p = payload as {
         onlineClients?: string[];
         clientTraffics?: { email: string; up: number; down: number }[];
-        clientTrafficSource?: 'xray' | 'tuic';
+        clientTrafficSource?: ClientSpeedSource;
         clientTrafficIntervalMs?: number;
       };
       if (Array.isArray(p.onlineClients)) {
@@ -764,7 +781,10 @@ export function useClients(options: UseClientsOptions = {}) {
         // dropped and an unchanged result returns the previous object — which lets
         // React bail out of the update instead of re-rendering the table.
         const next: Record<string, ClientSpeedEntry> = {};
-        const source = p.clientTrafficSource === 'tuic' ? 'tuic' : 'xray';
+        const source: ClientSpeedSource =
+          p.clientTrafficSource === 'tuic' || p.clientTrafficSource === 'node'
+            ? p.clientTrafficSource
+            : 'xray';
         const sampleIntervalMs =
           typeof p.clientTrafficIntervalMs === 'number' &&
           Number.isFinite(p.clientTrafficIntervalMs) &&

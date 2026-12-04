@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Alert,
@@ -34,6 +34,8 @@ import { FormField, rhfZodValidate } from '@/components/form/rhf';
 import { useNodesQuery } from '@/api/queries/useNodesQuery';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { catTabLabel } from '@/pages/settings/catTabLabel';
+import { withHostPort } from '@/lib/hosts/host-port';
+import HostAddressSelect from './HostAddressSelect';
 import { HostFinalMaskForm, HostMuxForm, HostSockoptForm } from './json-forms';
 
 type FormShape = Omit<BulkAddHostValues, 'isDisabled'> & {
@@ -99,7 +101,16 @@ function defaultsFor(host: HostRecord | null): FormShape {
   };
 }
 
-export default function HostFormModal({
+export default function HostFormModal(props: HostFormModalProps) {
+  const key = props.open ? (props.mode === 'add' ? 'add' : `edit:${props.host?.groupId}`) : null;
+  const [session, setSession] = useState({ key, generation: 0 });
+  if (key !== session.key) {
+    setSession({ key, generation: session.generation + (key === null ? 0 : 1) });
+  }
+  return <HostFormSession key={session.generation} {...props} />;
+}
+
+function HostFormSession({
   open,
   mode,
   host,
@@ -110,9 +121,18 @@ export default function HostFormModal({
 }: HostFormModalProps) {
   const { t } = useTranslation();
   const { isMobile } = useMediaQuery();
-  const methods = useForm<FormShape>({ defaultValues: defaultsFor(host) });
+  const methods = useForm<FormShape>({ defaultValues: defaultsFor(mode === 'edit' ? host : null) });
   const [messageApi, messageContextHolder] = message.useMessage();
   const [loading, setLoading] = useState(false);
+  const active = useRef(false);
+  const commitAddressEdit = useRef<(() => boolean) | null>(null);
+
+  useLayoutEffect(() => {
+    active.current = open;
+    return () => {
+      active.current = false;
+    };
+  }, [open]);
 
   const security = (useWatch({ control: methods.control, name: 'security' }) ?? 'same') as string;
   const fingerprint = (useWatch({ control: methods.control, name: 'fingerprint' }) ?? '') as string;
@@ -121,26 +141,13 @@ export default function HostFormModal({
     watchedSnis && watchedSnis.filter((s) => typeof s === 'string' && s.trim() !== '').length > 1,
   );
 
-  const watchedSingleSni = useWatch({ control: methods.control, name: 'sni' }) ?? '';
-  const hostSni = (watchedSnis && watchedSnis.length > 0 ? watchedSnis[0] : '') || watchedSingleSni;
+  const hostSni = watchedSnis?.[0] ?? '';
   const hostEchConfig = useWatch({ control: methods.control, name: 'echConfigList' }) ?? '';
   const showTls = security === 'tls' || security === 'reality' || security === 'same';
   const showTlsExtras = security === 'tls' || security === 'same';
   const isCipherSuitesEnabled = showTlsExtras && (!fingerprint || fingerprint === 'unsafe');
   const watchedHosts = useWatch({ control: methods.control, name: 'hosts' });
   const hasCidr = Boolean(watchedHosts?.some((h) => typeof h === 'string' && h.includes('/')));
-
-  // React resets this during render rather than in an effect so the modal's
-  // first open frame already shows cleared fields.
-  const openHost = open ? host : null;
-  const [syncedHost, setSyncedHost] = useState(openHost);
-  if (openHost !== syncedHost) {
-    setSyncedHost(openHost);
-    if (open) {
-      methods.reset(defaultsFor(host));
-      setLoading(false);
-    }
-  }
 
   const { nodes } = useNodesQuery();
 
@@ -208,11 +215,10 @@ export default function HostFormModal({
     const { enable, ...rest } = values;
     const isDisabled = !enable;
     const cleanedSnis = (rest.snis || []).map((s) => s.trim()).filter(Boolean);
-    const primarySni = cleanedSnis.length > 0 ? cleanedSnis[0] : rest.sni || '';
     const payload: BulkAddHostValues = {
       ...rest,
       hosts: (rest.hosts || []).filter((h) => h && h.trim() !== ''),
-      sni: primarySni,
+      sni: cleanedSnis[0] ?? '',
       snis: cleanedSnis,
       sniSharedRandom: cleanedSnis.length > 1 && Boolean(rest.sniSharedRandom),
       isDisabled,
@@ -220,6 +226,7 @@ export default function HostFormModal({
     setLoading(true);
     try {
       const res = await save(payload);
+      if (!active.current) return;
       if (res?.success) {
         messageApi.success(
           t(mode === 'add' ? 'pages.hosts.toasts.add' : 'pages.hosts.toasts.update'),
@@ -231,7 +238,7 @@ export default function HostFormModal({
     } catch (err) {
       console.error(err);
     } finally {
-      setLoading(false);
+      if (active.current) setLoading(false);
     }
   };
 
@@ -239,7 +246,10 @@ export default function HostFormModal({
     <Modal
       open={open}
       title={t(mode === 'add' ? 'pages.hosts.addHost' : 'pages.hosts.editHost')}
-      onOk={methods.handleSubmit(onFinish)}
+      onOk={(event) => {
+        if (commitAddressEdit.current?.() === false) return;
+        void methods.handleSubmit(onFinish)(event);
+      }}
       onCancel={() => onOpenChange(false)}
       confirmLoading={loading}
       okText={t('save')}
@@ -303,12 +313,10 @@ export default function HostFormModal({
                       tooltip={t('pages.hosts.hints.address')}
                       rules={{ validate: rhfZodValidate(BulkAddHostSchema.shape.hosts) }}
                     >
-                      <Select
-                        mode="tags"
-                        tagRender={selectTagRender}
+                      <HostAddressSelect
                         options={hostOptions}
-                        tokenSeparators={[',', ';', ' ']}
-                        placeholder="cdn.example.com, cdn2.example.com:443"
+                        commitEditRef={commitAddressEdit}
+                        validateEdit={() => void methods.trigger('hosts')}
                       />
                     </FormField>
                     {hasCidr && (
@@ -320,6 +328,12 @@ export default function HostFormModal({
                       name="port"
                       label={t('pages.hosts.fields.port')}
                       tooltip={t('pages.hosts.hints.port')}
+                      onAfterChange={(value) =>
+                        methods.setValue(
+                          'hosts',
+                          withHostPort(methods.getValues('hosts') ?? [], Number(value) || 0),
+                        )
+                      }
                     >
                       <InputNumber min={0} max={65535} />
                     </FormField>
