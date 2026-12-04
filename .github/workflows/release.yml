@@ -207,6 +207,8 @@ jobs:
             Происхождение: [MHSanaei/3x-ui](https://github.com/MHSanaei/3x-ui) → [hydraponique/3x-ui](https://github.com/hydraponique/3x-ui) (RoscomVPN) → этот форк.
             Установка: `bash <(curl -Ls https://raw.githubusercontent.com/Tatasik/3x-ui/main/install.sh)`
 
+            🤖 Ревью кода: PR-ы автоматически проверяет AI-ревьюер [CodeRabbit](https://github.com/apps/coderabbitai); Claude-интеграции из репозитория удалены.
+
   # =================================
   #  Windows Build
   # =================================
@@ -356,6 +358,8 @@ jobs:
             Происхождение: [MHSanaei/3x-ui](https://github.com/MHSanaei/3x-ui) → [hydraponique/3x-ui](https://github.com/hydraponique/3x-ui) (RoscomVPN) → этот форк.
             Установка: `bash <(curl -Ls https://raw.githubusercontent.com/Tatasik/3x-ui/main/install.sh)`
 
+            🤖 Ревью кода: PR-ы автоматически проверяет AI-ревьюер [CodeRabbit](https://github.com/apps/coderabbitai); Claude-интеграции из репозитория удалены.
+
   # =================================
   #  Rolling dev channel (per-commit)
   # =================================
@@ -406,7 +410,9 @@ jobs:
           commit=${COMMIT}
           built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
-          Автоматическая сборка каждого коммита из main. Не является стабильным релизом."
+          Автоматическая сборка каждого коммита из main. Не является стабильным релизом.
+
+          🤖 Ревью кода: PR-ы автоматически проверяет AI-ревьюер CodeRabbit; Claude-интеграции из репозитория удалены."
 
           # Force-move the dev-latest tag to this commit so the release tracks it.
           git tag -f dev-latest "${COMMIT}"
