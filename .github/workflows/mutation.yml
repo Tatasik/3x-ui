@@ -9,6 +9,13 @@ on:
     - cron: "0 3 * * *" # 03:00 UTC daily
   workflow_dispatch:
 
+# GitHub's scheduler can fire the delayed nightly cron more than once; without a
+# group the duplicate queued runs show up as "cancelled" in the Actions history.
+# Serialize the informational runs instead: one running, one pending, no mystery.
+concurrency:
+  group: mutation
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
