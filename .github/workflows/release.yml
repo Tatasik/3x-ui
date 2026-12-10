@@ -415,6 +415,31 @@ jobs:
 
           🤖 Ревью кода: PR-ы автоматически проверяет AI-ревьюер CodeRabbit; Claude-интеграции из репозитория удалены."
 
+          # Stale-publication guard: dev builds can finish out of order (two main
+          # pushes, or a manual repair dispatch racing a fresh push). The
+          # dev-release group serializes publishing but would happily publish an
+          # OLDER commit last, moving dev-latest backwards; the panel's dev
+          # updater compares commit hashes, so users would be offered a
+          # downgrade. Only publish when this commit is a descendant of (or equal
+          # to) whatever dev-latest currently tracks. Fail-open on API errors so
+          # a transient GitHub hiccup can't permanently block publishing.
+          if cmp_status=$(retry gh api "repos/${GITHUB_REPOSITORY}/compare/dev-latest...${COMMIT}" --jq '.status' 2>/dev/null); then
+            case "${cmp_status}" in
+              ahead|identical)
+                ;;
+              behind|diverged)
+                echo "::warning::candidate ${short} is '${cmp_status}' relative to published dev-latest; skipping stale publication"
+                exit 0
+                ;;
+              *)
+                echo "::warning::unexpected compare status '${cmp_status}'; publishing anyway"
+                ;;
+            esac
+          else
+            # 404 here means dev-latest doesn't exist yet (first dev release).
+            echo "compare against dev-latest unavailable; publishing"
+          fi
+
           # Force-move the dev-latest tag to this commit so the release tracks it.
           git tag -f dev-latest "${COMMIT}"
           retry git push -f origin refs/tags/dev-latest
