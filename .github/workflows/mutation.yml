@@ -22,7 +22,11 @@ permissions:
 jobs:
   gremlins:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # Per-package budget instead of a flat cap. Measured on ubuntu-latest:
+    # link ~5 min, runtime ~15-20 min, database ~35 min, while sub and service
+    # need well over 2 h and were killed at 120 minutes every single run.
+    # The matrix value is expressed in minutes per package below.
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
@@ -30,18 +34,23 @@ jobs:
           - name: sub
             path: ./internal/sub/
             exclude: ""
+            timeout: 300
           - name: runtime
             path: ./internal/web/runtime/
             exclude: ""
+            timeout: 60
           - name: link
             path: ./internal/util/link/
             exclude: ""
+            timeout: 30
           - name: database
             path: ./internal/database/
             exclude: 'dump_sqlite\.go'
+            timeout: 90
           - name: service
             path: ./internal/web/service/
             exclude: 'server\.go|xray\.go|inbound\.go|client_bulk\.go|inbound_traffic\.go|.*_postgres_test\.go'
+            timeout: 300
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
