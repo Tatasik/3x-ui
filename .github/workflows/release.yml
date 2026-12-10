@@ -423,22 +423,32 @@ jobs:
           # downgrade. Only publish when this commit is a descendant of (or equal
           # to) whatever dev-latest currently tracks. Fail-open on API errors so
           # a transient GitHub hiccup can't permanently block publishing.
-          if cmp_status=$(retry gh api "repos/${GITHUB_REPOSITORY}/compare/dev-latest...${COMMIT}" --jq '.status' 2>/dev/null); then
-            case "${cmp_status}" in
-              ahead|identical)
-                ;;
-              behind|diverged)
-                echo "::warning::candidate ${short} is '${cmp_status}' relative to published dev-latest; skipping stale publication"
-                exit 0
-                ;;
-              *)
-                echo "::warning::unexpected compare status '${cmp_status}'; publishing anyway"
-                ;;
-            esac
-          else
-            # 404 here means dev-latest doesn't exist yet (first dev release).
-            echo "compare against dev-latest unavailable; publishing"
-          fi
+          # Capture per attempt: `gh api --jq` can print a JSON error body to
+          # stdout on a failed attempt, and retry would concatenate it with a
+          # later success ("{\"message\":...\"}behind"), defeating the case match.
+          cmp_status=""
+          for attempt in 1 2 3 4 5; do
+            if cmp_status=$(gh api "repos/${GITHUB_REPOSITORY}/compare/dev-latest...${COMMIT}" --jq '.status' 2>/dev/null); then
+              break
+            fi
+            cmp_status=""
+            echo "compare attempt ${attempt} failed" >&2
+            [ "${attempt}" -lt 5 ] && sleep $((attempt * 5))
+          done
+          case "${cmp_status}" in
+            ahead|identical)
+              ;;
+            behind|diverged)
+              echo "::warning::candidate ${short} is '${cmp_status}' relative to published dev-latest; skipping stale publication"
+              exit 0
+              ;;
+            *)
+              # Empty means every attempt failed (a missing dev-latest tag gives
+              # 404 here — first dev release). Fail-open so a transient GitHub
+              # hiccup can't permanently block publishing.
+              echo "::warning::compare against dev-latest unavailable (status: '${cmp_status}'); publishing"
+              ;;
+          esac
 
           # Force-move the dev-latest tag to this commit so the release tracks it.
           git tag -f dev-latest "${COMMIT}"
