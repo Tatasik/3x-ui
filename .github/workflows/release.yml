@@ -9,16 +9,12 @@ on:
       - main
     tags:
       - "v*.*.*"
-    paths:
-      - "**.go"
-      - "go.mod"
-      - "go.sum"
-      - "**.sh"
-      - "frontend/**"
-      - "x-ui.service.debian"
-      - "x-ui.service.arch"
-      - "x-ui.service.rhel"
-      - ".github/workflows/release.yml"
+    # No path filters here, deliberately. The dev channel publishes a rolling
+    # build of every main commit, and the panel's dev-channel updater compares
+    # commit hashes, not versions. If a docs/workflow-only merge skipped this
+    # workflow, dev-latest would lag behind the stable tag and the dev channel
+    # would offer a DOWNGRADE (an older panel build) as an "update". Tag pushes
+    # ignore path filters anyway, so stable releases are unaffected.
 
 jobs:
   build:
@@ -371,7 +367,12 @@ jobs:
   publish-dev:
     name: Publish rolling dev release
     needs: [build, build-windows]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # push to main is the steady-state trigger; workflow_dispatch on main lets
+    # us republish dev-latest manually (e.g. after the job's own triggers were
+    # changed) without cutting a dummy tag.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       contents: write
