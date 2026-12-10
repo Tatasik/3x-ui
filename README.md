@@ -19,7 +19,7 @@
 
 ### Синхронизированный форк [3x-ui](https://github.com/MHSanaei/3x-ui) — оригинальный проект и автор: **[@MHSanaei](https://github.com/MHSanaei)**
 
-Это синхронизированное с апстримом продолжение: свежие релизы [MHSanaei/3x-ui](https://github.com/MHSanaei/3x-ui) подтянуты в форк, встроенный [RoscomVPN-роутинг](https://github.com/hydraponique/roscomvpn-routing) сохраняется. Текущая база: upstream **v3.11.0** ↔ форк **v6.11.1** (версии форка `v6.x.y` соответствуют апстриму `v3.x.y`).
+Это синхронизированное с апстримом продолжение: свежие релизы [MHSanaei/3x-ui](https://github.com/MHSanaei/3x-ui) подтянуты в форк, встроенный [RoscomVPN-роутинг](https://github.com/hydraponique/roscomvpn-routing) сохраняется. Текущая база: upstream **v3.12.0** ↔ форк **v6.12.0** (версии форка `v6.x.y` соответствуют апстриму `v3.x.y`).
 
 Происхождение: базовая панель — оригинальный проект **[@MHSanaei](https://github.com/MHSanaei)**, RoscomVPN-надстройка (роутинг, geo-базы, Happ-профили) — **[@hydraponique](https://github.com/hydraponique)**. Его форк давно не получал обновлений панели, поэтому здесь — поддерживаемое продолжение с синхронизацией релизов апстрима. Со своей стороны наверх предложен [PR #1](https://github.com/hydraponique/3x-ui/pull/1): если его примут, этот форк будет отправлен в архив.
 
