@@ -5,8 +5,13 @@ name: Mutation testing A/B (service-01 bucket, gremlins v0.6.0 vs v0.8.0)
 # v0.6.0 (baseline flags) and once on v0.8.0 with --test-selection --map-workers.
 # Both jobs run concurrently, so compare job durations and the mutant status
 # counts in the two JSON artifacts. Delete this file after the experiment.
+# Push trigger on the lab branch only: lets the experiment start without a
+# manual dispatch (e.g. from mobile). Delete the file after the experiment.
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - lab/mutation-ab
 
 # Do NOT share the nightly 'mutation' group: the experiment must not queue
 # behind (or be queued behind by) scheduled runs.
