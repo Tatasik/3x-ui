@@ -23,6 +23,7 @@ bucket job — rebalance after upstream syncs to fix that.
 
 import argparse
 import json
+import math
 import sys
 
 # Files skipped entirely (kept out of mutation testing on purpose, mirroring
@@ -45,6 +46,19 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("report", help="gremlins dry-run JSON report")
     ap.add_argument("buckets", type=int, help="number of buckets")
+    ap.add_argument("--seconds-per-mutant", type=float, default=28.0,
+                    help="cost model for the timeout estimate. 19.3 s was the "
+                    "package-wide average, but the measured worst case for a "
+                    "root-heavy bucket is ~28 s (a mutant in the package root "
+                    "runs the whole 165-file test suite, a mutant in a "
+                    "subpackage only that subpackage's tests). Default 28. "
+                    "Re-measure after toolchain changes.")
+    ap.add_argument("--setup-minutes", type=int, default=20,
+                    help="per-job fixed overhead (checkout, toolchain, coverage "
+                    "phase) added to the timeout estimate")
+    ap.add_argument("--timeout", type=int,
+                    help="override the emitted per-bucket timeout-minutes "
+                    "instead of the cost-model estimate")
     args = ap.parse_args()
 
     with open(args.report, "r", encoding="utf-8") as fh:
@@ -72,6 +86,16 @@ def main() -> int:
           f"across {len(all_names)} files; bucket loads: {sorted(loads)}",
           file=sys.stderr)
 
+    estimate = math.ceil(max(loads) * args.seconds_per_mutant / 60) + args.setup_minutes
+    if args.timeout is not None and estimate > args.timeout:
+        print(f"WARNING: cost model estimates {estimate} min but --timeout "
+              f"is {args.timeout}; the slowest bucket may hit its budget",
+              file=sys.stderr)
+    timeout = args.timeout if args.timeout is not None else estimate
+    print(f"# timeout estimate: {estimate} min "
+          f"({max(loads)} mutants x {args.seconds_per_mutant}s + {args.setup_minutes} min setup)",
+          file=sys.stderr)
+
     for idx, bucket in enumerate(buckets, start=1):
         mine = {name for name, _ in bucket}
         excluded = [n for n in all_names if n not in mine]
@@ -83,7 +107,7 @@ def main() -> int:
         # Single line on purpose: YAML folded scalars (>-) would inject spaces
         # into the regex and silently break the alternations.
         print(f"            exclude: '{regex}'")
-        print(f"            timeout: {int(__import__('math').ceil(max(loads) * 19.3 / 60)) + 15}")
+        print(f"            timeout: {timeout}")
     return 0
 
 

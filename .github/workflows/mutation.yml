@@ -54,7 +54,10 @@ jobs:
           # exactly their 300-min budget). Lines of code proved a poor balancing
           # metric, so the package is split into 16 buckets balanced by MUTANT
           # COUNT (~408 each; measured cost varies 7-28 s/mutant by subpackage, worst bucket needed ~200 min). Regenerate after upstream syncs
-          # with scripts/gen-mutation-buckets.py (dry-run report in, matrix out).
+          # with scripts/gen-mutation-buckets.py (dry-run report in, matrix out);
+          # the script estimates timeouts from a 28 s/mutant worst-case cost model
+          # (root-package mutants are the expensive ones) and warns if an explicit
+          # --timeout override is below its estimate.
           # The big five files (server/xray/inbound/client_bulk/inbound_traffic)
           # stay excluded, as before. Exclusions match paths RELATIVE to the
           # selected directory (gremlins v0.6.0 -E semantics) and are anchored, so
