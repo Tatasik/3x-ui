@@ -16,16 +16,20 @@ name: Mutation A/B v2 (cached test map, gremlins v0.8.0)
 #
 #   * The regex now lives in a workflow-level env and is passed to -E in BOTH
 #     jobs -- the v1 bug cannot come back.
-#   * GREMLINS_CACHE_DIR + actions/cache. Verified in gremlins v0.8.0 source
-#     (internal/coverage/testmapcache.go): the test map is saved PER PACKAGE
-#     (tmp + rename) as soon as that package is fully mapped, keyed by the
-#     test binary's build ID. A killed run keeps every completed package, and
-#     the next run resumes mapping where it stopped.
+#   * actions/cache over ~/.cache/gremlins. Verified in the gremlins v0.8.0
+#     source (internal/coverage/testmapcache.go + cmd/unleash.go): the test
+#     map cache is ALREADY ON by default in v0.8.0 (coverage.New is called
+#     without WithTestMapCacheDir, so cacheDirPath() falls back to
+#     os.UserCacheDir(), i.e. ~/.cache/gremlins/testmap). It is saved PER
+#     PACKAGE (tmp + rename) as soon as that package is fully mapped, keyed
+#     by the test binary's build ID. A killed run keeps every completed
+#     package, and the next run resumes mapping where it stopped.
+#     (--cache-dir / --cache-env-ignore / --cache-salt exist only on main,
+#     not in the v0.8.0 release; the v0.8.0 map cache key is scope+buildTags
+#     and does NOT include env vars, so no env-ignore is needed.)
 #   * Job 1 (map-cold) builds the map and starts mutating; job 2 (warm) runs
 #     after it, restores the cache, skips the hours of mapping and MEASURES
 #     the per-mutant cost that test-selection actually buys.
-#   * --cache-env-ignore=GITHUB_* keeps GitHub's per-run env vars out of the
-#     cache keys (without it CI never gets a cache hit).
 #
 # Baselines already measured, no v0.6.0 arm needed:
 #   * whole service package, v0.6.0: ~19 s/mutant, ~42 h total (A/B v1).
@@ -53,7 +57,7 @@ env:
   # The service-01 bucket, identical to .github/workflows/mutation.yml.
   # Passed to gremlins -E in every job below.
   EXCLUDE: '^(server\.go|xray\.go|inbound\.go|client_bulk\.go|inbound_traffic\.go|.*_postgres_test\.go|calendar_renew\.go|client-wireguard-devices\.go|client-wireguard-validation\.go|client\.go|client_amneziawg\.go|client_attach_selection\.go|client_bulk_external_link\.go|client_crud\.go|client_delete_binding\.go|client_depletion_settings\.go|client_detach_selection\.go|client_external_link\.go|client_group_bulk_scope\.go|client_group_scope\.go|client_groups\.go|client_hwid\.go|client_inbound_apply\.go|client_keepalive\.go|client_link\.go|client_locks\.go|client_lookup\.go|client_node_apply\.go|client_node_dispatch\.go|client_paging\.go|client_partial_update\.go|client_portable\.go|client_renewal_preview\.go|client_renewal_reenable\.go|client_sync_orphan\.go|client_traffic\.go|client_usage_history\.go|client_user_suggestions\.go|client_wireguard\.go|database_maintenance\.go|discord/discord\.go|discord/gateway\.go|discord/report\.go|discord/subscriber\.go|email/email\.go|email/subscriber\.go|external_hwid\.go|external_traffic_inform\.go|fallback\.go|geodata\.go|happ\.go|happ_crypto\.go|host\.go|inbound_amneziawg\.go|inbound_client_ips\.go|inbound_clients\.go|inbound_disable\.go|inbound_flow_restore\.go|inbound_info\.go|inbound_migration\.go|inbound_mtproto\.go|inbound_node_claims\.go|inbound_node_ips\.go|inbound_protocol\.go|inbound_push_guard\.go|inbound_settings_clients\.go|inbound_settings_commit\.go|inbound_slim_cache\.go|inbound_sublink\.go|inbound_traffic_apply\.go|inbound_traffic_global\.go|inbound_tuic\.go|inbound_util\.go|inbound_vless_fallback\.go|inbound_xhttp\.go|integration/nord\.go|integration/pia\.go|integration/warp\.go|metric_history\.go|network_traffic\.go|network_traffic_collect\.go|network_traffic_routes_linux\.go|node\.go|node_client_delete_queue\.go|node_client_delete_verify\.go|node_contract\.go|node_fleet\.go|node_mtls\.go|node_reset_queue\.go|node_restart\.go|node_snapshot\.go|node_snapshot_merge\.go|node_telemetry\.go|node_tree\.go|outbound/outbound\.go|outbound/probe_http\.go|outbound_subscription\.go|panel/api_token\.go|panel/panel\.go|panel/panel_unix\.go|panel/sponsor\.go|panel/user\.go|panel/websocket\.go|panel_listener\.go|port_conflict\.go|reality_scan\.go|reality_watch\.go|reality_watch_xray\.go|restore_listeners_pg\.go|server_scope\.go|setting\.go|setting_mtls\.go|setting_sub_render\.go|setting_wechat\.go|sub_balancer\.go|sub_balancer_problems\.go|sub_data_invalidation\.go|tgbot/helpers\.go|tgbot/notices\.go|tgbot/screen\.go|tgbot/screen_client_guide\.go|tgbot/screen_client_header\.go|tgbot/screen_client_one_link\.go|tgbot/screen_client_qr\.go|tgbot/screen_client_views\.go|tgbot/screen_inline\.go|tgbot/screen_legacy\.go|tgbot/screen_view\.go|tgbot/screen_views\.go|tgbot/screens_art\.go|tgbot/tgbot\.go|tgbot/tgbot_broadcast\.go|tgbot/tgbot_client\.go|tgbot/tgbot_event\.go|tgbot/tgbot_inbound\.go|tgbot/tgbot_invite\.go|tgbot/tgbot_level\.go|tgbot/tgbot_report\.go|tgbot/tgbot_router\.go|tgbot/tgbot_send\.go|traffic_writer\.go|tuic_relay_apply\.go|tuic_relay_reconcile\.go|tuic_settings\.go|tuic_traffic_receipt\.go|url_safety\.go|wechat/report\.go|wechat/report_limits\.go|wechat/subscriber\.go|wechat/wechat\.go|xray_amneziawg_outbound\.go|xray_balancer_override\.go|xray_bind_conflict\.go|xray_bind_probe_unix\.go|xray_depletion_restart\.go|xray_lifecycle_reason\.go|xray_metrics\.go|xray_runtime_deps\.go|xray_setting\.go|xray_setting_dns_routing\.go|xray_setting_routing_sync\.go|xray_traffic_receipt\.go)$'
-  CACHE_DIR: /home/runner/gremcache
+  CACHE_DIR: /home/runner/.cache/gremlins
 
 jobs:
   # ---------- job 1: build the test map (cold) ----------
@@ -73,7 +77,7 @@ jobs:
       - name: Restore gremlins test-map cache
         uses: actions/cache@v4
         with:
-          path: /home/runner/gremcache
+          path: /home/runner/.cache/gremlins
           # Any source change invalidates a package's build ID; the prefix
           # restore still salvages every package that did not change.
           key: grem-testmap-${{ runner.os }}-${{ hashFiles('**/*.go', '**/go.mod', '**/go.sum') }}
@@ -94,7 +98,6 @@ jobs:
           # persisted; the warm job resumes from them.
           timeout 320m gremlins unleash \
             --test-selection --map-workers 4 \
-            --cache-env-ignore 'GITHUB_*,GITHUB_RUN_ID,GITHUB_RUN_NUMBER,GITHUB_RUN_ATTEMPT,GITHUB_SHA,GITHUB_JOB' \
             -E "$EXCLUDE" -o "$OUT" "$TARGET" || echo "stopped by soft timeout (exit $?)"
           echo "cold end:   $(date -u +%H:%M:%S)"
           ls -la "$OUT" || true
@@ -115,8 +118,8 @@ jobs:
   # The map is already on disk (restore by key), so mapping reduces to a
   # `go tool buildid` per package and mutation starts immediately. This job's
   # duration minus ~4 min of setup IS the test-selection answer.
-  # Verdicts are cached too (--cache-dir implies it), so a re-dispatch of a
-  # timed-out warm job resumes where it stopped.
+  # (v0.8.0 caches only the MAP, not verdicts -- verdict caching is a
+  # main-branch feature -- so a timed-out warm job restarts from zero.)
   s01-v08-warm:
     needs: s01-map-cold
     runs-on: ubuntu-latest
@@ -130,7 +133,7 @@ jobs:
       - name: Restore gremlins test-map cache
         uses: actions/cache@v4
         with:
-          path: /home/runner/gremcache
+          path: /home/runner/.cache/gremlins
           key: grem-testmap-${{ runner.os }}-${{ hashFiles('**/*.go', '**/go.mod', '**/go.sum') }}
           restore-keys: |
             grem-testmap-${{ runner.os }}-
@@ -146,7 +149,6 @@ jobs:
           echo "warm start: $(date -u +%H:%M:%S)"
           gremlins unleash \
             --test-selection --map-workers 4 \
-            --cache-env-ignore 'GITHUB_*,GITHUB_RUN_ID,GITHUB_RUN_NUMBER,GITHUB_RUN_ATTEMPT,GITHUB_SHA,GITHUB_JOB' \
             -E "$EXCLUDE" -o "$OUT" "$TARGET"
           echo "warm end:   $(date -u +%H:%M:%S)"
       - name: Verdict summary
