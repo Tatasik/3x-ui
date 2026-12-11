@@ -1,0 +1,166 @@
+name: Mutation A/B v2 (cached test map, gremlins v0.8.0)
+
+# One-shot experiment, take two. What A/B v1 taught us (runs of 2026-12-11):
+#
+#   1. BUG: the run step never passed -E, so both arms mutated the WHOLE
+#      service package (~8k mutants), not the service-01 bucket. Measured
+#      anyway: v0.6.0 whole-package throughput is ~19 s/mutant (642 mutants
+#      in 205 min before the ceiling killed it).
+#   2. --test-selection pays a MAPPING phase first: it compiles each package's
+#      test binary once, then runs EVERY test of the package on its own with
+#      coverage. On this bucket the mapping alone did not finish in 210 min
+#      (log: "Mapping the tests of 8 packages..." at 16:09, killed 19:35 --
+#      3h26m of mapping, 0 mutants tested).
+#
+# What v2 does differently:
+#
+#   * The regex now lives in a workflow-level env and is passed to -E in BOTH
+#     jobs -- the v1 bug cannot come back.
+#   * GREMLINS_CACHE_DIR + actions/cache. Verified in gremlins v0.8.0 source
+#     (internal/coverage/testmapcache.go): the test map is saved PER PACKAGE
+#     (tmp + rename) as soon as that package is fully mapped, keyed by the
+#     test binary's build ID. A killed run keeps every completed package, and
+#     the next run resumes mapping where it stopped.
+#   * Job 1 (map-cold) builds the map and starts mutating; job 2 (warm) runs
+#     after it, restores the cache, skips the hours of mapping and MEASURES
+#     the per-mutant cost that test-selection actually buys.
+#   * --cache-env-ignore=GITHUB_* keeps GitHub's per-run env vars out of the
+#     cache keys (without it CI never gets a cache hit).
+#
+# Baselines already measured, no v0.6.0 arm needed:
+#   * whole service package, v0.6.0: ~19 s/mutant, ~42 h total (A/B v1).
+#   * service-01 bucket, v0.6.0: completed in 204 min (run #33, job success).
+#
+# Delete this file after the experiment.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - lab/mutation-ab
+    paths:
+      - '.github/workflows/mutation-ab2.yml'
+
+concurrency:
+  group: mutation-ab2
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  TARGET: ./internal/web/service/
+  # The service-01 bucket, identical to .github/workflows/mutation.yml.
+  # Passed to gremlins -E in every job below.
+  EXCLUDE: '^(server\.go|xray\.go|inbound\.go|client_bulk\.go|inbound_traffic\.go|.*_postgres_test\.go|calendar_renew\.go|client-wireguard-devices\.go|client-wireguard-validation\.go|client\.go|client_amneziawg\.go|client_attach_selection\.go|client_bulk_external_link\.go|client_crud\.go|client_delete_binding\.go|client_depletion_settings\.go|client_detach_selection\.go|client_external_link\.go|client_group_bulk_scope\.go|client_group_scope\.go|client_groups\.go|client_hwid\.go|client_inbound_apply\.go|client_keepalive\.go|client_link\.go|client_locks\.go|client_lookup\.go|client_node_apply\.go|client_node_dispatch\.go|client_paging\.go|client_partial_update\.go|client_portable\.go|client_renewal_preview\.go|client_renewal_reenable\.go|client_sync_orphan\.go|client_traffic\.go|client_usage_history\.go|client_user_suggestions\.go|client_wireguard\.go|database_maintenance\.go|discord/discord\.go|discord/gateway\.go|discord/report\.go|discord/subscriber\.go|email/email\.go|email/subscriber\.go|external_hwid\.go|external_traffic_inform\.go|fallback\.go|geodata\.go|happ\.go|happ_crypto\.go|host\.go|inbound_amneziawg\.go|inbound_client_ips\.go|inbound_clients\.go|inbound_disable\.go|inbound_flow_restore\.go|inbound_info\.go|inbound_migration\.go|inbound_mtproto\.go|inbound_node_claims\.go|inbound_node_ips\.go|inbound_protocol\.go|inbound_push_guard\.go|inbound_settings_clients\.go|inbound_settings_commit\.go|inbound_slim_cache\.go|inbound_sublink\.go|inbound_traffic_apply\.go|inbound_traffic_global\.go|inbound_tuic\.go|inbound_util\.go|inbound_vless_fallback\.go|inbound_xhttp\.go|integration/nord\.go|integration/pia\.go|integration/warp\.go|metric_history\.go|network_traffic\.go|network_traffic_collect\.go|network_traffic_routes_linux\.go|node\.go|node_client_delete_queue\.go|node_client_delete_verify\.go|node_contract\.go|node_fleet\.go|node_mtls\.go|node_reset_queue\.go|node_restart\.go|node_snapshot\.go|node_snapshot_merge\.go|node_telemetry\.go|node_tree\.go|outbound/outbound\.go|outbound/probe_http\.go|outbound_subscription\.go|panel/api_token\.go|panel/panel\.go|panel/panel_unix\.go|panel/sponsor\.go|panel/user\.go|panel/websocket\.go|panel_listener\.go|port_conflict\.go|reality_scan\.go|reality_watch\.go|reality_watch_xray\.go|restore_listeners_pg\.go|server_scope\.go|setting\.go|setting_mtls\.go|setting_sub_render\.go|setting_wechat\.go|sub_balancer\.go|sub_balancer_problems\.go|sub_data_invalidation\.go|tgbot/helpers\.go|tgbot/notices\.go|tgbot/screen\.go|tgbot/screen_client_guide\.go|tgbot/screen_client_header\.go|tgbot/screen_client_one_link\.go|tgbot/screen_client_qr\.go|tgbot/screen_client_views\.go|tgbot/screen_inline\.go|tgbot/screen_legacy\.go|tgbot/screen_view\.go|tgbot/screen_views\.go|tgbot/screens_art\.go|tgbot/tgbot\.go|tgbot/tgbot_broadcast\.go|tgbot/tgbot_client\.go|tgbot/tgbot_event\.go|tgbot/tgbot_inbound\.go|tgbot/tgbot_invite\.go|tgbot/tgbot_level\.go|tgbot/tgbot_report\.go|tgbot/tgbot_router\.go|tgbot/tgbot_send\.go|traffic_writer\.go|tuic_relay_apply\.go|tuic_relay_reconcile\.go|tuic_settings\.go|tuic_traffic_receipt\.go|url_safety\.go|wechat/report\.go|wechat/report_limits\.go|wechat/subscriber\.go|wechat/wechat\.go|xray_amneziawg_outbound\.go|xray_balancer_override\.go|xray_bind_conflict\.go|xray_bind_probe_unix\.go|xray_depletion_restart\.go|xray_lifecycle_reason\.go|xray_metrics\.go|xray_runtime_deps\.go|xray_setting\.go|xray_setting_dns_routing\.go|xray_setting_routing_sync\.go|xray_traffic_receipt\.go)$'
+  CACHE_DIR: /home/runner/gremcache
+
+jobs:
+  # ---------- job 1: build the test map (cold) ----------
+  # Mapping cost is per PACKAGE (not per mutant): each of the 8 service
+  # packages' tests run one-by-one with coverage. This did not fit 210 min in
+  # A/B v1. 320 min of soft timeout leaves room for the cache post-save;
+  # completed packages are already on disk even if we stop mid-mapping.
+  s01-map-cold:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Restore gremlins test-map cache
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/gremcache
+          # Any source change invalidates a package's build ID; the prefix
+          # restore still salvages every package that did not change.
+          key: grem-testmap-${{ runner.os }}-${{ hashFiles('**/*.go', '**/go.mod', '**/go.sum') }}
+          restore-keys: |
+            grem-testmap-${{ runner.os }}-
+      - name: Stub internal/web/dist for go:embed
+        run: mkdir -p internal/web/dist && touch internal/web/dist/.gitkeep
+      - name: Install gremlins v0.8.0
+        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.8.0
+      - name: Cache stats before
+        run: find "$CACHE_DIR" -name '*.json' 2>/dev/null | wc -l || true
+      - name: Run gremlins (map + start mutating)
+        run: |
+          OUT="mutation-ab2-cold.json"
+          echo "cold start: $(date -u +%H:%M:%S)"
+          # Soft timeout (not the runner ceiling) so the job ends gracefully
+          # and actions/cache post-save runs. Completed packages are already
+          # persisted; the warm job resumes from them.
+          timeout 320m gremlins unleash \
+            --test-selection --map-workers 4 \
+            --cache-env-ignore 'GITHUB_*,GITHUB_RUN_ID,GITHUB_RUN_NUMBER,GITHUB_RUN_ATTEMPT,GITHUB_SHA,GITHUB_JOB' \
+            -E "$EXCLUDE" -o "$OUT" "$TARGET" || echo "stopped by soft timeout (exit $?)"
+          echo "cold end:   $(date -u +%H:%M:%S)"
+          ls -la "$OUT" || true
+      - name: Cache stats after (packages saved)
+        if: always()
+        run: |
+          find "$CACHE_DIR" -name '*.json' 2>/dev/null | wc -l || true
+          du -sh "$CACHE_DIR" 2>/dev/null || true
+      - name: Upload report (if any mutants ran)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutation-ab2-cold
+          path: mutation-ab2-cold.json
+          if-no-files-found: ignore
+
+  # ---------- job 2: measure the warm run ----------
+  # The map is already on disk (restore by key), so mapping reduces to a
+  # `go tool buildid` per package and mutation starts immediately. This job's
+  # duration minus ~4 min of setup IS the test-selection answer.
+  # Verdicts are cached too (--cache-dir implies it), so a re-dispatch of a
+  # timed-out warm job resumes where it stopped.
+  s01-v08-warm:
+    needs: s01-map-cold
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Restore gremlins test-map cache
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/gremcache
+          key: grem-testmap-${{ runner.os }}-${{ hashFiles('**/*.go', '**/go.mod', '**/go.sum') }}
+          restore-keys: |
+            grem-testmap-${{ runner.os }}-
+      - name: Stub internal/web/dist for go:embed
+        run: mkdir -p internal/web/dist && touch internal/web/dist/.gitkeep
+      - name: Install gremlins v0.8.0
+        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.8.0
+      - name: Cache stats before (expect warm packages)
+        run: find "$CACHE_DIR" -name '*.json' 2>/dev/null | wc -l || true
+      - name: Run gremlins (warm map, mutation phase)
+        run: |
+          OUT="mutation-ab2-warm.json"
+          echo "warm start: $(date -u +%H:%M:%S)"
+          gremlins unleash \
+            --test-selection --map-workers 4 \
+            --cache-env-ignore 'GITHUB_*,GITHUB_RUN_ID,GITHUB_RUN_NUMBER,GITHUB_RUN_ATTEMPT,GITHUB_SHA,GITHUB_JOB' \
+            -E "$EXCLUDE" -o "$OUT" "$TARGET"
+          echo "warm end:   $(date -u +%H:%M:%S)"
+      - name: Verdict summary
+        if: always()
+        run: |
+          for f in mutation-ab2-*.json; do
+            [ -f "$f" ] || continue
+            echo "== $f =="
+            jq -r '.. | objects | .status? // empty' "$f" 2>/dev/null | sort | uniq -c || true
+          done
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutation-ab2-warm
+          path: mutation-ab2-warm.json
+          if-no-files-found: ignore
