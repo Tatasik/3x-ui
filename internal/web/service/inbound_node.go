@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"maps"
@@ -14,10 +13,11 @@ import (
 
 	"github.com/mhsanaei/3x-ui/v3/internal/amneziawgkern"
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
+	"github.com/mhsanaei/3x-ui/v3/internal/database/inboundmove"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/logger"
-	"github.com/mhsanaei/3x-ui/v3/internal/util/common"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/runtime"
+	"github.com/mhsanaei/3x-ui/v3/internal/web/snapshotdiag"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 
 	"gorm.io/gorm"
@@ -115,7 +115,7 @@ func (s *InboundService) NodeIsPending(nodeID *int) bool {
 // ReconcileNode pushes every inbound and sweeps undesired remote tags even when
 // individual operations fail, returning the failures joined: one inbound the
 // node rejects (e.g. a legacy protocol failing validation, #5685) must not
-// stall its traffic sync, which syncOne runs independently.
+// stall traffic sync.
 func (s *InboundService) ReconcileNode(ctx context.Context, rt *runtime.Remote, n *model.Node) error {
 	if rt == nil || n == nil || n.Id <= 0 {
 		return nil
@@ -126,15 +126,37 @@ func (s *InboundService) ReconcileNode(ctx context.Context, rt *runtime.Remote, 
 	if !turn.wait(ctx) {
 		return ctx.Err()
 	}
-	if err := deliverNodeClientDeletes(ctx, nodeID, rt); err != nil {
-		// Whole-inbound replacement or sweeping could detach a newer same-email
-		// client on the receiver without checking the pending delete's binding.
-		return errors.Join(err, s.reconcilePendingInboundRemarks(ctx, rt, n))
+	return s.reconcileNode(ctx, rt, n, nil)
+}
+
+func (s *InboundService) reconcileNode(ctx context.Context, rt *runtime.Remote, n *model.Node, recheck func() error) error {
+	nodeID := n.Id
+	db := database.GetDB()
+	fences, err := readNodeMoveFences(db.WithContext(ctx), nodeID)
+	if err != nil {
+		return err
 	}
 	var errs []error
-	db := database.GetDB()
+	if len(fences.inbounds) > 0 {
+		// Keep dirty reconciliation pending while still converging unrelated inbounds.
+		errs = append(errs, inboundmove.ErrReserved)
+	}
+	if recheck != nil {
+		if err := recheck(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+	}
+	if err := deliverNodeClientDeletes(ctx, nodeID, rt, fences); err != nil {
+		// A full rewrite or sweep could detach a newer version of the pending client.
+		if recheck != nil {
+			if stale := recheck(); stale != nil {
+				return errors.Join(append(errs, err, stale)...)
+			}
+		}
+		return errors.Join(append(errs, err, s.reconcilePendingInboundRemarks(ctx, rt, n, fences))...)
+	}
 	var inbounds []*model.Inbound
-	if err := db.Model(model.Inbound{}).Where("node_id = ?", nodeID).Find(&inbounds).Error; err != nil {
+	if err := db.WithContext(ctx).Model(model.Inbound{}).Where("node_id = ?", nodeID).Order("id").Find(&inbounds).Error; err != nil {
 		return errors.Join(append(errs, err)...)
 	}
 	remoteInbounds, err := rt.ListInboundOptions(ctx)
@@ -149,8 +171,28 @@ func (s *InboundService) ReconcileNode(ctx context.Context, rt *runtime.Remote, 
 	}
 	prefix := nodeTagPrefix(&nodeID)
 	desiredTags := make(map[string]struct{}, len(inbounds)*2)
-	for _, ib := range inbounds {
+	for _, remoteIb := range remoteInbounds {
+		if fences.protectsRemote(remoteIb) {
+			desiredTags[remoteIb.Tag] = struct{}{}
+		}
+	}
+	// Leave part of the reconcile deadline for deleting obsolete inbounds.
+	// Resume from the first deferred ID so slow pushes cannot monopolize ticks.
+	pushCtx, cancelPush := ctx, func() {}
+	if deadline, ok := ctx.Deadline(); ok {
+		reserve := min(5*time.Second, max(0, time.Until(deadline)/4))
+		pushCtx, cancelPush = context.WithDeadline(ctx, deadline.Add(-reserve))
+	}
+	defer cancelPush()
+	start, saveCursor := rt.BeginInboundReconcile(inbounds)
+	resumeID := 0
+	pushDB := db.WithContext(pushCtx)
+	for offset := range inbounds {
+		ib := inbounds[(start+offset)%len(inbounds)]
 		desiredTags[ib.Tag] = struct{}{}
+		if fences.protectsInbound(ib) {
+			continue
+		}
 		// existsOnNode: does the node already report this inbound under any of the
 		// tag forms it may be stored as? If so, an unchanged push can be skipped.
 		_, existsOnNode := remoteTagSet[ib.Tag]
@@ -167,26 +209,21 @@ func (s *InboundService) ReconcileNode(ctx context.Context, rt *runtime.Remote, 
 				}
 			}
 		}
-		runtimeIb := ib
-		if built, bErr := s.buildInboundForNodePush(db, ib); bErr == nil {
-			runtimeIb = built
-		}
+		var alias *runtime.RemoteInboundOption
 		if !existsOnNode && n.Guid != "" && ib.OriginNodeGuid == n.Guid {
 			var compatible []runtime.RemoteInboundOption
 			for _, remoteIb := range remoteInbounds {
-				if remoteIb.Port == runtimeIb.Port &&
-					remoteIb.Protocol == runtimeIb.Protocol &&
-					strings.TrimSpace(remoteIb.Listen) == strings.TrimSpace(runtimeIb.Listen) {
+				if remoteIb.Port == ib.Port &&
+					remoteIb.Protocol == ib.Protocol &&
+					strings.TrimSpace(remoteIb.Listen) == strings.TrimSpace(ib.Listen) {
 					compatible = append(compatible, remoteIb)
 				}
 			}
 			switch len(compatible) {
 			case 1:
-				alias := compatible[0]
+				alias = &compatible[0]
 				desiredTags[alias.Tag] = struct{}{}
-				rt.AdoptInboundAlias(runtimeIb, alias)
 				existsOnNode = true
-				logger.Infof("adopted compatible inbound %q on node %s as %q", alias.Tag, n.Name, ib.Tag)
 			case 0:
 				// No compatible occupant: keep the normal create path, which
 				// leaves a real port/protocol drift loud.
@@ -194,13 +231,46 @@ func (s *InboundService) ReconcileNode(ctx context.Context, rt *runtime.Remote, 
 				for _, candidate := range compatible {
 					desiredTags[candidate.Tag] = struct{}{}
 				}
-				errs = append(errs, fmt.Errorf("reconcile inbound %q: ambiguous compatible remote inbounds", ib.Tag))
+				errs = append(errs, fmt.Errorf("reconcile inbound %d: ambiguous compatible remote inbounds", ib.Id))
 				continue
 			}
 		}
-		if _, err := rt.ReconcileInbound(ctx, runtimeIb, existsOnNode); err != nil {
-			errs = append(errs, fmt.Errorf("reconcile inbound %q: %w", ib.Tag, err))
+		var runtimeIb *model.Inbound
+		var prepErr error
+		if pushCtx.Err() == nil {
+			runtimeIb, prepErr = s.buildInboundForNodePush(pushDB, ib)
 		}
+		// SQL observes pushCtx. JSON work on a single payload runs synchronously,
+		// so check the budget again before recording an alias or sending it.
+		if pushCtx.Err() != nil {
+			if resumeID == 0 {
+				resumeID = ib.Id
+				errs = append(errs, runtime.ErrInboundReconcileCoolingDown)
+			}
+			continue
+		}
+		if prepErr != nil {
+			errs = append(errs, fmt.Errorf("prepare inbound %d: %w", ib.Id, prepErr))
+			continue
+		}
+		if recheck != nil {
+			if err := recheck(); err != nil {
+				saveCursor(ib.Id)
+				return errors.Join(append(errs, err)...)
+			}
+		}
+		if alias != nil {
+			rt.AdoptInboundAlias(runtimeIb, *alias)
+			logger.Infof("adopted compatible inbound %q on node %s as %q", alias.Tag, n.Name, ib.Tag)
+		}
+		if _, err := rt.ReconcileInbound(pushCtx, runtimeIb, existsOnNode); err != nil {
+			errs = append(errs, fmt.Errorf("reconcile inbound %d: %w", ib.Id, err))
+		}
+	}
+	saveCursor(resumeID)
+	cancelPush()
+	if err := ctx.Err(); err != nil {
+		return errors.Join(append(errs, err)...)
 	}
 	// Before the next clean sync adopts the node's inbounds, "absent locally"
 	// means "not imported yet" — sweeping now would wipe the node at onboarding.
@@ -221,11 +291,32 @@ func (s *InboundService) ReconcileNode(ctx context.Context, rt *runtime.Remote, 
 				continue
 			}
 		}
+		if recheck != nil {
+			if err := recheck(); err != nil {
+				return errors.Join(append(errs, err)...)
+			}
+		}
 		if err := rt.DelInbound(ctx, &model.Inbound{Tag: tag}); err != nil {
 			errs = append(errs, fmt.Errorf("reconcile delete %q: %w", tag, err))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// OnlyNodeReconcileCoolingDown reports whether reconciliation made no new
+// failed attempts, including pending deletion retry delays.
+func OnlyNodeReconcileCoolingDown(err error) bool {
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		causes := joined.Unwrap()
+		for _, cause := range causes {
+			if !OnlyNodeReconcileCoolingDown(cause) {
+				return false
+			}
+		}
+		return len(causes) != 0
+	}
+	return errors.Is(err, runtime.ErrInboundReconcileCoolingDown) || OnlyNodeClientDeleteCoolingDown(err)
 }
 
 const resetGracePeriodMs int64 = 30000
@@ -315,6 +406,66 @@ func (write nodeClientTrafficWrite) apply(tx *gorm.DB, now int64) error {
 		cs.ExpiryTime, cs.Reset, cs.ResetDay, cs.ResetWeekday,
 		cs.LastOnline, cs.Email,
 	).Error
+}
+
+// End a batch before a repeated key or special lifecycle change so the next
+// write sees the preceding result, just as it would with individual updates.
+func applyNodeTrafficWrites(tx *gorm.DB, writes []nodeClientTrafficWrite, now int64) error {
+	const batchSize = sqliteMaxVars / 10
+	seen := make(map[string]struct{}, min(batchSize, len(writes)))
+	for len(writes) > 0 {
+		clear(seen)
+		for _, write := range writes[:min(batchSize, len(writes))] {
+			if write.renewed || write.frozen || !write.stats.Enable {
+				break
+			}
+			if _, duplicate := seen[write.stats.Email]; duplicate {
+				break
+			}
+			seen[write.stats.Email] = struct{}{}
+		}
+		if len(seen) < 2 {
+			if err := writes[0].apply(tx, now); err != nil {
+				return err
+			}
+			writes = writes[1:]
+			continue
+		}
+		if err := applyEnabledNodeTrafficBatch(tx, writes[:len(seen)]); err != nil {
+			return err
+		}
+		writes = writes[len(seen):]
+	}
+	return nil
+}
+
+// Enabled input preserves the master's enable flag. PostgreSQL prelocks the
+// targets in snapshot order before the update can visit them in plan order.
+func applyEnabledNodeTrafficBatch(tx *gorm.DB, batch []nodeClientTrafficWrite) error {
+	const row = "(CAST(? AS INT), CAST(? AS TEXT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT))"
+	args := make([]any, 0, len(batch)*10)
+	for index, write := range batch {
+		stats := write.stats
+		args = append(args, index, stats.Email, write.deltaUp, write.deltaDown, stats.Total,
+			stats.ExpiryTime, stats.Reset, stats.ResetDay, stats.ResetWeekday, stats.LastOnline)
+	}
+	source := "changes"
+	if tx.Name() == database.DialectPostgres {
+		source = `(SELECT changes.* FROM changes JOIN client_traffics AS target ON target.email = changes.address
+			ORDER BY changes.seq FOR NO KEY UPDATE OF target)`
+	}
+	query := fmt.Sprintf(`
+WITH changes(seq, address, du, dd, quota, expiry, period, day_of_month, day_of_week, seen) AS (VALUES %s)
+UPDATE client_traffics SET
+  up = %s, down = %s, enable = enable, total = usage.quota, expiry_time = %s,
+  reset = usage.period, reset_day = usage.day_of_month, reset_weekday = usage.day_of_week, last_online = %s
+FROM %s AS usage WHERE client_traffics.email = usage.address`,
+		strings.Repeat(row+",", len(batch)-1)+row,
+		strings.Replace(database.ClampedAddExpr("up"), "?", "usage.du", 1),
+		strings.Replace(database.ClampedAddExpr("down"), "?", "usage.dd", 1),
+		strings.Replace(database.ClientTrafficExpiryMergeExpr(), "?", "usage.expiry", 1),
+		database.GreatestExpr("last_online", "usage.seen"), source)
+	return tx.Exec(query, args...).Error
 }
 
 // mergeActivationExpiry: master absolute wins; node may only activate when
@@ -455,30 +606,101 @@ func (s *InboundService) SnapshotHasUnadoptedInbounds(nodeID int, snap *runtime.
 // SetRemoteTraffic merges a node snapshot. justPushed marks the tick whose
 // config push just landed, whose snapshot may still predate it (#6228).
 func (s *InboundService) SetRemoteTraffic(nodeID int, snap *runtime.TrafficSnapshot, dirty, justPushed bool) (bool, error) {
-	return s.mergeNodeTraffic(context.Background(), nodeID, snap, dirty, justPushed, nil, nil, time.Now())
+	return s.mergeNodeTraffic(context.Background(), nodeID, snap, dirty, justPushed, nil, nil, time.Now(), nil)
 }
 
 // MergeOnlineNodeTraffic rechecks eligibility inside the serialized writer.
-func (s *InboundService) MergeOnlineNodeTraffic(ctx context.Context, node *model.Node, snap *runtime.TrafficSnapshot, dirty, justPushed bool, poll xray.NodeOnlinePoll, observedAt time.Time) (bool, error) {
-	return s.mergeNodeTraffic(ctx, node.Id, snap, dirty, justPushed, node, &poll, observedAt)
+func (s *InboundService) MergeOnlineNodeTraffic(ctx context.Context, node *model.Node, snap *runtime.TrafficSnapshot, dirty, justPushed bool, poll xray.NodeOnlinePoll, observedAt time.Time, stamp NodeMovePollStamp) (bool, error) {
+	return s.mergeNodeTraffic(ctx, node.Id, snap, dirty, justPushed, node, &poll, observedAt, &stamp)
 }
 
-func (s *InboundService) mergeNodeTraffic(ctx context.Context, nodeID int, snap *runtime.TrafficSnapshot, dirty, justPushed bool, sampledNode *model.Node, poll *xray.NodeOnlinePoll, observedAt time.Time) (bool, error) {
+func (s *InboundService) mergeNodeTraffic(ctx context.Context, nodeID int, snap *runtime.TrafficSnapshot, dirty, justPushed bool, sampledNode *model.Node, poll *xray.NodeOnlinePoll, observedAt time.Time, stamp *NodeMovePollStamp) (bool, error) {
+	return s.mergeNodeTrafficWithAuthority(ctx, nodeID, snap, dirty, justPushed, sampledNode, poll, observedAt, stamp, nil, nil)
+}
+
+func (s *InboundService) mergeNodeTrafficWithAuthority(ctx context.Context, nodeID int, snap *runtime.TrafficSnapshot, dirty, justPushed bool, sampledNode *model.Node, poll *xray.NodeOnlinePoll, observedAt time.Time, stamp *NodeMovePollStamp, authority *NodeSnapshotAuthority, publish func(*runtime.TrafficSnapshot)) (bool, error) {
 	var structuralChange bool
-	queuedAt := time.Now()
-	// Node merges take the background lane: a per-client mutation the operator
-	// is waiting on must not queue behind the next batch of 5s snapshots.
-	err := submitTrafficWriteBackground(func() error {
-		if err := ctx.Err(); err != nil {
-			return err
+	generation := database.ConnectionGeneration()
+	diagnostic := snapshotdiag.From(ctx)
+	var err error
+	var writerWait, mergeTime time.Duration
+	var replay nodeAccountingReplay
+	var previousConflict error
+	for attempt := range nodeAccountingAttempts {
+		queuedAt := time.Now()
+		started := false
+		err = submitTrafficWriteContext(ctx, func() error {
+			started = true
+			start := time.Now()
+			writerWait += start.Sub(queuedAt)
+			defer func() { mergeTime += time.Since(start) }()
+			if database.ConnectionGeneration() != generation {
+				return ErrDatabaseRestoring
+			}
+			if stamp != nil {
+				if diagnostic != nil {
+					diagnostic.Stage = "move_stamp_recheck"
+				}
+				current, err := ReadNodeMovePollStamp(ctx, nodeID)
+				if err != nil {
+					return err
+				}
+				if stamp.nodeID != nodeID || current.generation != stamp.generation || !slices.Equal(current.jobs, stamp.jobs) {
+					return ErrStaleInboundMovePoll
+				}
+			}
+			if diagnostic != nil {
+				diagnostic.Stage = "merge"
+			}
+			var mergeErr error
+			attemptSnapshot := cloneNodeAccountingInput(snap)
+			replay.retrying = attempt != 0
+			structuralChange, mergeErr = s.setRemoteTrafficObserved(ctx, nodeID, attemptSnapshot, dirty, justPushed, sampledNode, poll, observedAt, &replay, authority)
+			if mergeErr == nil && snap != nil {
+				publishNodeAccountingInput(snap, attemptSnapshot)
+			}
+			if mergeErr == nil && authority != nil && authority.metrics != nil && publish != nil && ctx.Err() == nil {
+				publish(authority.metrics)
+			}
+			return mergeErr
+		}, true)
+		if !started {
+			writerWait += time.Since(queuedAt)
 		}
-		started := time.Now()
-		var inner error
-		structuralChange, inner = s.setRemoteTrafficObserved(ctx, nodeID, snap, dirty, justPushed, sampledNode, poll, observedAt)
-		logger.Debugf("node traffic writer: node_id=%d queue_wait_ms=%d writer_ms=%d success=%t",
-			nodeID, started.Sub(queuedAt).Milliseconds(), time.Since(started).Milliseconds(), inner == nil)
-		return inner
-	})
+		var conflict *nodeAccountingConflict
+		if !errors.As(err, &conflict) {
+			if errors.Is(err, ErrStaleNodeAccountingSnapshot) {
+				err = errors.Join(err, previousConflict)
+			}
+			break
+		}
+		if diagnostic != nil {
+			diagnostic.AccountingConflicts++
+		}
+		previousConflict = conflict.cause
+		if attempt == nodeAccountingAttempts-1 {
+			logger.Warningf("node accounting conflicts exhausted: node_id=%d attempts=%d writer_wait_ms=%d merge_ms=%d", nodeID, attempt+1, writerWait.Milliseconds(), mergeTime.Milliseconds())
+			break
+		}
+		logger.Debugf("node accounting conflict: node_id=%d attempt=%d writer_wait_ms=%d merge_ms=%d", nodeID, attempt+1, writerWait.Milliseconds(), mergeTime.Milliseconds())
+		timer := time.NewTimer(time.Duration(attempt+1) * 15 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+		timer.Stop()
+		if ctx.Err() != nil {
+			err = ctx.Err()
+			break
+		}
+		if diagnostic != nil {
+			diagnostic.AccountingRetries++
+		}
+	}
+	if diagnostic != nil {
+		diagnostic.WriterWait = snapshotdiag.Measure(writerWait)
+		diagnostic.Merge = snapshotdiag.Measure(mergeTime)
+	}
 	if err != nil && poll == nil {
 		// As on a failed fetch: a node whose snapshot did not merge keeps no online set.
 		s.ClearNodeOnlineClients(nodeID)
@@ -577,11 +799,11 @@ func adoptedWireInbound(c, snapIb *model.Inbound, adoptedSettings string) *model
 
 // snapshotDropsEveryHubClient reports a node that lists no clients where the hub
 // still links some: a reset or half-started node, never an authoritative removal.
-func snapshotDropsEveryHubClient(tx *gorm.DB, inboundID int, wireSettings string) bool {
-	clients, err := ParseInboundSettingsClients(wireSettings)
+func snapshotDropsEveryHubClient(tx *gorm.DB, inboundID int, wireSettings string, settingsCache *nodeSettingsCache) bool {
+	has, err := settingsCache.hasClients(wireSettings)
 	// Settings that do not parse list no client the hub could keep either; storing them
 	// would only hand every later reader of the row a blob it cannot use.
-	if err == nil && len(clients) > 0 {
+	if err == nil && has {
 		return false
 	}
 	var links int64
@@ -591,23 +813,18 @@ func snapshotDropsEveryHubClient(tx *gorm.DB, inboundID int, wireSettings string
 	return links > 0
 }
 
-// snapshotAttachedEmails lowercases the emails a snapshot inbound's settings list;
+// snapshotAttachedEmailsCached lowercases the emails a snapshot inbound's settings list;
 // ok is false when the settings cannot be parsed, so membership is unknown.
-func snapshotAttachedEmails(settings string) (map[string]struct{}, bool) {
-	clients, err := ParseInboundSettingsClients(settings)
-	if err != nil {
-		return nil, false
-	}
-	emails := make(map[string]struct{}, len(clients))
-	for i := range clients {
-		emails[strings.ToLower(clients[i].Email)] = struct{}{}
-	}
-	return emails, true
+func snapshotAttachedEmailsCached(settings string, settingsCache *nodeSettingsCache) (map[string]struct{}, bool) {
+	return settingsCache.attachedEmails(settings)
 }
 
 func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.TrafficSnapshot, dirty, justPushed bool) (bool, error) {
-	return s.setRemoteTrafficObserved(context.Background(), nodeID, snap, dirty, justPushed, nil, nil, time.Now())
+	return s.setRemoteTrafficObserved(context.Background(), nodeID, snap, dirty, justPushed, nil, nil, time.Now(), nil)
 }
+
+// Keep cancellation matching for existing consumers of the merge result.
+var ErrIneligibleNodeSnapshot = fmt.Errorf("node snapshot scope changed: %w", context.Canceled)
 
 // loadNodeMergeScope uses one projected read for both eligibility and merge scope.
 // It runs inside the serialized writer; never reuse the dispatch-time dirty flag
@@ -616,25 +833,25 @@ func loadNodeMergeScope(db *gorm.DB, nodeID int, sampledNode *model.Node) (model
 	var row model.Node
 	if sampledNode == nil {
 		// Direct/internal callers retain their existing narrow merge lookup.
-		db.Select("guid", "config_dirty", "inbound_sync_mode", "inbound_tags").Where("id = ?", nodeID).First(&row)
+		db.Select("guid", "config_dirty", "config_dirty_at", "inbound_sync_mode", "inbound_tags").Where("id = ?", nodeID).First(&row)
 		row.Id = nodeID
 		return row, nil
 	}
-	err := db.Select("id", "enable", "status", "guid", "uptime_secs", "scheme",
+	err := db.Select("id", "created_at", "inbounds_adopted_at", "enable", "status", "guid", "uptime_secs", "scheme",
 		"address", "port", "base_path", "api_token", "allow_private_address",
-		"tls_verify_mode", "pinned_cert_sha256", "outbound_tag", "config_dirty",
+		"tls_verify_mode", "pinned_cert_sha256", "outbound_tag", "config_dirty", "config_dirty_at",
 		"inbound_sync_mode", "inbound_tags").Where("id = ?", nodeID).First(&row).Error
 	if err != nil {
 		return row, err
 	}
 	decryptToken(&row)
 	if !row.Enable || row.Status != "online" || !runtime.SameNodeSnapshotScope(sampledNode, &row) {
-		return row, context.Canceled
+		return row, ErrIneligibleNodeSnapshot
 	}
 	return row, nil
 }
 
-func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID int, snap *runtime.TrafficSnapshot, dirty, justPushed bool, sampledNode *model.Node, poll *xray.NodeOnlinePoll, observedAt time.Time) (bool, error) {
+func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID int, snap *runtime.TrafficSnapshot, dirty, justPushed bool, sampledNode *model.Node, poll *xray.NodeOnlinePoll, observedAt time.Time, replay *nodeAccountingReplay, stamps ...*NodeSnapshotAuthority) (_ bool, retErr error) {
 	nodeSnapshotMergeMu.Lock()
 	defer nodeSnapshotMergeMu.Unlock()
 	if snap == nil || nodeID <= 0 {
@@ -642,6 +859,52 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 	}
 	db := database.GetDB()
 	now := time.Now().UnixMilli()
+	var settingsCache nodeSettingsCache
+	defer settingsCache.clear()
+
+	var authority *NodeSnapshotAuthority
+	if len(stamps) > 0 {
+		authority = stamps[0]
+	}
+	runFencedUsage := func() (bool, error) {
+		if replay != nil && replay.retrying {
+			return false, ErrStaleNodeAccountingSnapshot
+		}
+		metrics, lockedScope, currentScope, err := mergeFencedNodeUsage(ctx, db, sampledNode, snap, authority, poll, observedAt)
+		if err != nil {
+			return false, err
+		}
+		authority.metrics = metrics
+		if authority.matchesCleanPhase(lockedScope) {
+			authority.observedFresh(currentScope)
+		}
+		return false, nil
+	}
+	if authority != nil {
+		authority.metrics = nil
+		reset, err := authority.lockReset()
+		if err != nil {
+			return false, err
+		}
+		defer reset()
+		if !authority.MayAdopt() {
+			return runFencedUsage()
+		}
+	}
+
+	masterGuid, _ := (&SettingService{}).GetPanelGuid()
+
+	var tx *gorm.DB
+	var txStarted time.Time
+	committed := false
+	defer func() {
+		if tx != nil && !committed {
+			if rollbackErr := tx.Rollback().Error; rollbackErr == nil && db.Name() == database.DialectPostgres && isNodeSerializationFailure(retErr) {
+				retErr = &nodeAccountingConflict{cause: retErr}
+			}
+			logger.Debugf("node traffic transaction: node_id=%d tx_ms=%d committed=false", nodeID, time.Since(txStarted).Milliseconds())
+		}
+	}()
 
 	// originGuidFor attributes a synced inbound to the panel that physically
 	// hosts it. A node's OWN inbounds report either an empty origin or — on
@@ -652,9 +915,44 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 	// collapse two physical nodes into one bucket. Only a DIFFERENT, non-empty
 	// origin (an inbound the node forwards from its own sub-node) is kept as-is,
 	// so a chained Node1->Node2->Node3 still attributes Node3's inbounds to Node3.
-	nodeRow, err := loadNodeMergeScope(db, nodeID, sampledNode)
-	if err != nil {
-		return false, err
+	readDB := db.WithContext(ctx)
+	var nodeRow model.Node
+	nodeLockedInTx := false
+	if authority != nil && snap.StructuralRevision != "" && db.Name() == database.DialectPostgres {
+		txStarted = time.Now()
+		var err error
+		tx, nodeRow, err = beginNodeAccountingTx(ctx, db, sampledNode, true)
+		if err != nil {
+			return false, err
+		}
+		if !authority.permitsConfig(nodeRow) {
+			if replay != nil && replay.retrying {
+				return false, ErrStaleNodeAccountingSnapshot
+			}
+			// Release the rejected clean transaction before verified usage-only accounting.
+			rollbackErr := tx.Rollback().Error
+			tx = nil
+			if rollbackErr != nil {
+				return false, rollbackErr
+			}
+			return runFencedUsage()
+		}
+		readDB = tx
+		nodeLockedInTx = true
+	} else {
+		var err error
+		nodeRow, err = loadNodeMergeScope(readDB, nodeID, sampledNode)
+		if err != nil {
+			return false, err
+		}
+		if authority != nil {
+			if !runtime.SameNodeEnrollment(sampledNode, &nodeRow) {
+				return false, ErrIneligibleNodeSnapshot
+			}
+			if !authority.permitsConfig(nodeRow) {
+				return runFencedUsage()
+			}
+		}
 	}
 	// Re-read inside the serialized writer: a client added while this snapshot
 	// was in flight marks the node dirty after the caller sampled the flag.
@@ -664,49 +962,42 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 	lifecycleFrozen := dirty || justPushed
 	nodeRow.Id = nodeID
 	unmanagedTag := unmanagedTagPredicate(&nodeRow)
-	selfKey := effectiveNodeKey(&model.Node{Id: nodeID, Guid: nodeRow.Guid})
-	guidShared := nodeRow.Guid != "" && selfKey != nodeRow.Guid
-	originGuidFor := func(snapIb *model.Inbound) string {
-		if snapIb.OriginNodeGuid != "" && snapIb.OriginNodeGuid != nodeRow.Guid && len(snapIb.OriginNodeGuid) <= maxPanelGuidLen {
-			return snapIb.OriginNodeGuid
-		}
-		return selfKey
+	selfKey, err := effectiveNodeKeyWithDB(readDB, &nodeRow, masterGuid)
+	if err != nil {
+		return false, err
 	}
+	originGuidFor := func(ib *model.Inbound) string { return nodeSnapshotOriginKey(ib, nodeRow.Guid, selfKey) }
 
-	readDB := db
-	var tx *gorm.DB
-	var txStarted time.Time
-	committed := false
-	defer func() {
-		if tx != nil && !committed {
-			tx.Rollback()
-			logger.Debugf("node traffic transaction: node_id=%d tx_ms=%d committed=false", nodeID, time.Since(txStarted).Milliseconds())
-		}
-	}()
-	if snap.StructuralRevision != "" {
+	if tx == nil && snap.StructuralRevision != "" {
 		// Validate the compact cache and consume its membership in one snapshot,
 		// rather than validating outside the write transaction.
 		txStarted = time.Now()
-		if db.Name() == database.DialectPostgres {
-			tx = db.Begin(&sql.TxOptions{Isolation: sql.LevelRepeatableRead})
-		} else {
-			tx = db.Begin()
-		}
-		if tx.Error != nil {
-			return false, tx.Error
-		}
-		if err := database.LockPostgresWriter(tx); err != nil {
+		tx, _, err = beginNodeAccountingTx(ctx, db, sampledNode, false)
+		if err != nil {
 			return false, err
 		}
 		readDB = tx
 	}
 
+	fences, err := readNodeMoveFences(readDB, nodeID)
+	if err != nil {
+		return false, err
+	}
+	fencedEmails, err := fences.clientEmails(readDB)
+	if err != nil {
+		return false, err
+	}
 	masterRevision, versions, trustedMembership, err := masterSnapshotRevision(readDB, nodeID, snap, &nodeRow, selfKey)
 	if err != nil {
 		return false, err
 	}
+	if replay != nil && replay.checked && (masterRevision == "" || replay.master != masterRevision ||
+		replay.dirty != dirty || replay.dirtyAt != nodeRow.ConfigDirtyAt) {
+		delete(s.snapshotMerges, nodeID)
+		return false, ErrStaleNodeAccountingSnapshot
+	}
 	cached := s.snapshotMerges[nodeID]
-	skipStructure := trustedMembership && !dirty && !justPushed && masterRevision != "" && cached != nil && cached.db == db && cached.revision == masterRevision
+	skipStructure := len(fences.inbounds) == 0 && trustedMembership && !dirty && !justPushed && masterRevision != "" && cached != nil && cached.db == db && cached.revision == masterRevision
 	var central []model.Inbound
 	var cachedAliases map[string]*model.Inbound
 	if skipStructure {
@@ -723,7 +1014,6 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 		cachedAliases, valid = cached.restoreInboundAliases(nodeID, snap, central)
 		if !valid {
 			skipStructure = false
-			delete(s.snapshotMerges, nodeID)
 		}
 	}
 	if !skipStructure {
@@ -749,6 +1039,9 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 	}
 
 	var centralClientStats []xray.ClientTraffic
+	if len(fences.inbounds) > 0 {
+		snap = fences.filterSnapshot(snap, central, tagToCentral)
+	}
 	if len(central) > 0 {
 		ids := make([]int, 0, len(central))
 		for i := range central {
@@ -763,15 +1056,6 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 		}
 	}
 	lifecycleRevision := ""
-	if masterRevision != "" {
-		lifecycleRevision = snapshotLifecycleRevision(centralClientStats)
-	}
-	if skipStructure && cached.lifecycleRevision != lifecycleRevision {
-		skipStructure = false
-	}
-	if skipStructure {
-		maps.Copy(tagToCentral, cachedAliases)
-	}
 
 	type csKey struct {
 		inboundID int
@@ -851,10 +1135,9 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 			for email := range cached.attached[snapIb.Id] {
 				reportedEmails[email] = struct{}{}
 			}
-		} else if clients, err := s.GetClients(snapIb); err == nil {
-			for _, client := range clients {
-				reportedEmails[client.Email] = struct{}{}
-			}
+		} else {
+			settingsCache.pin(snapIb.Settings)
+			settingsCache.addClientEmails(snapIb.Settings, reportedEmails)
 		}
 	}
 
@@ -864,6 +1147,10 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 	if len(reportedEmails) > 0 {
 		snapEmailList := make([]string, 0, len(reportedEmails))
 		for email := range reportedEmails {
+			if homed, ok := centralCSByEmail[email]; ok {
+				statByEmail[email] = homed
+				continue
+			}
 			snapEmailList = append(snapEmailList, email)
 		}
 		for _, batch := range chunkStrings(snapEmailList, sqliteMaxVars) {
@@ -881,6 +1168,39 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 		}
 	}
 
+	if masterRevision != "" {
+		// A shared accumulator may be homed outside this node. Its stats-only lifecycle
+		// changes must invalidate the cache even when the client record is unchanged.
+		var outside []xray.ClientTraffic
+		for email, row := range statByEmail {
+			if centralCSByEmail[email] == nil {
+				outside = append(outside, *row)
+			}
+		}
+		lifecycleRows := centralClientStats
+		if len(outside) > 0 {
+			lifecycleRows = append(slices.Clone(centralClientStats), outside...)
+			sort.Slice(lifecycleRows, func(i, j int) bool { return lifecycleRows[i].Id < lifecycleRows[j].Id })
+		}
+		lifecycleRevision = snapshotLifecycleRevision(lifecycleRows)
+		if skipStructure && cached.lifecycleRevision != lifecycleRevision {
+			skipStructure = false
+		}
+	}
+	if replay != nil {
+		if replay.checked && (replay.lifecycle != lifecycleRevision || !maps.Equal(replay.owedResets, owedResets)) {
+			delete(s.snapshotMerges, nodeID)
+			return false, ErrStaleNodeAccountingSnapshot
+		}
+		*replay = nodeAccountingReplay{
+			checked: true, master: masterRevision, lifecycle: lifecycleRevision,
+			dirty: dirty, dirtyAt: nodeRow.ConfigDirtyAt, owedResets: owedResets,
+		}
+	}
+	if skipStructure {
+		maps.Copy(tagToCentral, cachedAliases)
+	}
+
 	// The host rows the node's inbounds already hold count against this merge's adoption.
 	hostGroups := adoptableHostGroups(snap.HostGroups)
 	hostGroupsSkipped := len(snap.HostGroups) - len(hostGroups)
@@ -891,13 +1211,20 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 		}
 	}
 
+	var conflictingTags, resolvedTags []string
+	var oversizeTags map[string]string
 	var claimInputs nodeClaimInputs
 	if !skipStructure {
-		claimInputs = readNodeClaimInputs(snap)
+		for _, snapIb := range snap.Inbounds {
+			if snapIb != nil {
+				settingsCache.pin(snapIb.Settings)
+			}
+		}
+		claimInputs = readNodeClaimInputsCached(snap, &settingsCache)
 	}
 	if tx == nil {
 		txStarted = time.Now()
-		tx = db.Begin()
+		tx = db.WithContext(ctx).Begin()
 		if tx.Error != nil {
 			return false, tx.Error
 		}
@@ -909,6 +1236,7 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 	claims := &nodeClientClaims{}
 	rawSettings := make(map[*model.Inbound]string, len(snap.Inbounds))
 	if !skipStructure {
+		oversizeTags = make(map[string]string)
 		claims, err = loadNodeClientClaims(tx, nodeID, claimInputs)
 		if err != nil {
 			return false, err
@@ -918,8 +1246,15 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 		for _, snapIb := range snap.Inbounds {
 			if snapIb != nil {
 				rawSettings[snapIb] = snapIb.Settings
-				snapIb.Settings = claims.apply(snapIb.Settings)
+				applied := claims.applyCached(snapIb.Settings, &settingsCache)
+				if applied != snapIb.Settings {
+					snapIb.Settings = applied
+					settingsCache.pin(applied)
+				}
 			}
+		}
+		if len(claims.usageOnly) == 0 {
+			settingsCache.retainInbounds(snap.Inbounds)
 		}
 	}
 
@@ -945,7 +1280,6 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 		mergedCentral := make(map[int]struct{}, len(central))
 
 		snapTags := make(map[string]struct{}, len(snap.Inbounds))
-		oversizeTags := map[string]string{}
 		for snapIdx, snapIb := range snap.Inbounds {
 			if snapIb == nil {
 				continue
@@ -1027,20 +1361,17 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 				}
 				chosenTag, err := pickFreeTag()
 				if err != nil {
+					if isNodeSerializationFailure(err) {
+						return false, err
+					}
 					logger.Warningf("setRemoteTraffic: check tag %q failed: %v", snapIb.Tag, err)
 					continue
 				}
 				if chosenTag == "" {
-					key := fmt.Sprintf("%d:%s", nodeID, snapIb.Tag)
-					if _, seen := reportedRemoteTagConflict.LoadOrStore(key, struct{}{}); !seen {
-						logger.Warningf(
-							"setRemoteTraffic: tag %q from node %d collides with an existing inbound even after the n%d- prefix — skipping (rename one side to remove the duplicate)",
-							snapIb.Tag, nodeID, nodeID,
-						)
-					}
+					conflictingTags = append(conflictingTags, snapIb.Tag)
 					continue
 				}
-				reportedRemoteTagConflict.Delete(fmt.Sprintf("%d:%s", nodeID, snapIb.Tag))
+				resolvedTags = append(resolvedTags, snapIb.Tag)
 				newIb := model.Inbound{
 					UserId:                defaultUserId,
 					NodeID:                &nodeID,
@@ -1068,6 +1399,9 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 					PreserveClientTraffic: snapIb.PreserveClientTraffic,
 				}
 				if err := tx.Create(&newIb).Error; err != nil {
+					if isNodeSerializationFailure(err) {
+						return false, err
+					}
 					logger.Warningf("setRemoteTraffic: create central inbound for tag %q failed: %v", snapIb.Tag, err)
 					continue
 				}
@@ -1079,6 +1413,9 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 				hostGroupsSkipped += skipped
 				if len(rows) > 0 {
 					if err := tx.Create(&rows).Error; err != nil {
+						if isNodeSerializationFailure(err) {
+							return false, err
+						}
 						logger.Warningf("setRemoteTraffic: adopt host rows for tag %q failed: %v", newIb.Tag, err)
 					} else {
 						hostRowBudget -= len(rows)
@@ -1097,16 +1434,17 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 			// deleted moments ago if this snapshot was fetched before the deletion
 			// push landed — filter just-deleted emails out while their tombstone lives.
 			adoptedSettings := snapIb.Settings
-			if stripped, changed := stripTombstonedClients(adoptedSettings); changed {
+			if stripped, changed := stripTombstonedClientsCached(adoptedSettings, &settingsCache); changed {
 				adoptedSettings = stripped
 			}
-			if deduped, changed := dedupeSettingsClients(adoptedSettings); changed {
+			if deduped, changed := dedupeSettingsClientsCached(adoptedSettings, &settingsCache); changed {
 				adoptedSettings = deduped
 			}
 			updates := map[string]any{}
-			if !dirty && snapshotDropsEveryHubClient(tx, c.Id, adoptedSettings) {
+			protected := fences.protectsInbound(c)
+			if !dirty && !protected && snapshotDropsEveryHubClient(tx, c.Id, adoptedSettings, &settingsCache) {
 				degradedInbounds[c.Id] = c.Tag
-			} else if !dirty {
+			} else if !dirty && !protected {
 				pendingAdopts[c.Id] = pendingAdopt{wireSettings: adoptedSettings, config: nodeInboundConfigUpdates(c, snapIb)}
 			}
 			if (snapIb.Up != c.Up || snapIb.Down != c.Down) && (!inGrace || snapIb.Up+snapIb.Down <= c.Up+c.Down) {
@@ -1116,7 +1454,7 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 			// Physical-home attribution is independent of config-dirty state, so
 			// keep it current even while the node has pending offline edits. Writes
 			// once to backfill an existing row, then stays equal (#4983).
-			if og := originGuidFor(snapIb); c.OriginNodeGuid != og {
+			if og := originGuidFor(snapIb); !protected && c.OriginNodeGuid != og {
 				updates["origin_node_guid"] = og
 			}
 
@@ -1129,7 +1467,6 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 			}
 		}
 
-		logOversizeNodeInbounds(nodeID, oversizeTags)
 		if hostGroupsSkipped > 0 {
 			logger.Warningf(
 				"setRemoteTraffic: node %d: left out %d host group adoption(s) — a group is limited to %d bytes and the node's inbounds to %d host rows",
@@ -1156,7 +1493,7 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 		}
 
 		for _, c := range central {
-			if dirty {
+			if dirty || fences.protectsInbound(&c) {
 				continue
 			}
 			// A node inbound created disabled is never delivered, so its absence from the snapshot
@@ -1264,7 +1601,7 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 				continue
 			}
 			inGrace := c.LastTrafficResetTime > 0 && now-c.LastTrafficResetTime < resetGracePeriodMs
-			if !inGrace || ib.Up+ib.Down <= c.Up+c.Down {
+			if (ib.Up != c.Up || ib.Down != c.Down) && (!inGrace || ib.Up+ib.Down <= c.Up+c.Down) {
 				if err := tx.Model(&model.Inbound{}).Where("id = ?", c.Id).Updates(map[string]any{"up": ib.Up, "down": ib.Down}).Error; err != nil {
 					return false, err
 				}
@@ -1293,6 +1630,7 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 		if !ok {
 			continue
 		}
+		protected := fences.protectsInbound(c)
 		snapEmails := make(map[string]struct{}, len(snapIb.ClientStats))
 		// Parsed once per inbound on the first renewal candidate, not per client.
 		var snapExpiries map[string]int64
@@ -1301,10 +1639,10 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 		if skipStructure {
 			attachedOnNode, membershipKnown = cached.attached[snapIb.Id]
 		} else {
-			attachedOnNode, membershipKnown = snapshotAttachedEmails(snapIb.Settings)
+			attachedOnNode, membershipKnown = snapshotAttachedEmailsCached(snapIb.Settings, &settingsCache)
 		}
-		usageOnly := claims.usageOnlyIn(rawSettings[snapIb])
-		if membershipKnown {
+		usageOnly := claims.usageOnlyInCached(rawSettings[snapIb], &settingsCache)
+		if membershipKnown && !skipStructure {
 			maps.Copy(attachedOnNode, usageOnly)
 		}
 		for _, cs := range snapIb.ClientStats {
@@ -1320,7 +1658,8 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 			// pre-reset counters: only usage may move for this client.
 			_, owed := owedResets[cs.Email]
 			_, onlyUsage := usageOnly[strings.ToLower(cs.Email)]
-			clientFrozen := lifecycleFrozen || owed || onlyUsage
+			_, movingEmail := fencedEmails[strings.ToLower(cs.Email)]
+			clientFrozen := lifecycleFrozen || owed || onlyUsage || protected || movingEmail
 
 			base, seen := nodeBaselines[cs.Email]
 			var deltaUp, deltaDown int64
@@ -1336,7 +1675,7 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 			counterDipped := dippedWhileFrozen[cs.Email] || (seen && (canon.Up < base.Up || canon.Down < base.Down))
 
 			if _, rowExists := statByEmail[cs.Email]; !rowExists {
-				if dirty {
+				if dirty || protected || movingEmail {
 					continue
 				}
 				_, isNewInbound := newInboundIDs[c.Id]
@@ -1400,7 +1739,7 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 				// Reject when the node's own settings still carry the old absolute:
 				// lagging ClientStats after a master shorten mimic a renew (#6228).
 				if snapExpiries == nil {
-					snapExpiries = settingsClientAbsoluteExpiries(snapIb.Settings)
+					snapExpiries = settingsClientAbsoluteExpiriesCached(snapIb.Settings, &settingsCache)
 				}
 				if se, ok := snapExpiries[cs.Email]; ok && se <= existing.ExpiryTime {
 					renewed = false
@@ -1459,7 +1798,7 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 			stageBaseline(cs.Email, canon, stillOwed)
 		}
 
-		if skipStructure {
+		if skipStructure || protected {
 			continue
 		}
 		for k, existing := range centralCS {
@@ -1467,6 +1806,9 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 				continue
 			}
 			if k.inboundID != c.Id {
+				continue
+			}
+			if _, moving := fencedEmails[strings.ToLower(k.email)]; moving {
 				continue
 			}
 			if _, degraded := degradedInbounds[c.Id]; degraded {
@@ -1505,6 +1847,29 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 	}
 
 	syncFailedInbounds := map[int]struct{}{}
+	if skipStructure && structuralChange {
+		// A stats-only lifecycle transition can resume structural writes on a cache hit.
+		// Recheck ownership in this transaction before trusting the node's client fields.
+		for _, ib := range snap.Inbounds {
+			if ib != nil {
+				settingsCache.pin(ib.Settings)
+			}
+		}
+		claims, err = loadNodeClientClaims(tx, nodeID, readNodeClaimInputsCached(snap, &settingsCache))
+		if err != nil {
+			return false, err
+		}
+		for _, ib := range snap.Inbounds {
+			if ib != nil {
+				applied := claims.applyCached(ib.Settings, &settingsCache)
+				if applied != ib.Settings {
+					ib.Settings = applied
+					settingsCache.pin(applied)
+				}
+			}
+		}
+		settingsCache.retainInbounds(snap.Inbounds)
+	}
 	if !skipStructure || structuralChange {
 		detached := make(map[int]struct{})
 		for _, snapIb := range snap.Inbounds {
@@ -1515,10 +1880,10 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 			if !ok {
 				continue
 			}
-			if dirty {
+			if dirty || fences.protectsInbound(c) {
 				continue
 			}
-			clients, gcErr := s.GetClients(snapIb)
+			clients, gcErr := settingsCache.clients(snapIb.Settings)
 			if gcErr != nil {
 				logger.Warningf("setRemoteTraffic: parse clients for tag %q failed: %v", snapIb.Tag, gcErr)
 				syncFailedInbounds[c.Id] = struct{}{}
@@ -1555,7 +1920,7 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 			liftChanged := false
 			if adopt && !isNew {
 				// Use the staged traffic values before flushing their SQL updates (#6228).
-				if lifted, changed := liftClientLifecycleInSettings(p.wireSettings, statByEmail); changed {
+				if lifted, changed := liftClientLifecycleInSettingsCached(p.wireSettings, statByEmail, &settingsCache); changed {
 					adoptedSettings, liftChanged = lifted, true
 				}
 			}
@@ -1580,6 +1945,9 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 				return false, err
 			}
 			if rejected != nil {
+				if isNodeSerializationFailure(rejected) {
+					return false, rejected
+				}
 				logger.Warningf("setRemoteTraffic: sync clients for tag %q failed: %v", snapIb.Tag, rejected)
 				syncFailedInbounds[c.Id] = struct{}{}
 				// The row holds what the node reported: pushing it back gets refused there and keeps the node dirty.
@@ -1609,16 +1977,17 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 		}
 		structuralChange = structuralChange || marked
 	}
+	cacheableClaims := len(claims.refused) == 0 && len(claims.storedSubID) == 0
+	keepPostAttached := !skipStructure && len(fences.inbounds) == 0 && cacheableClaims && trustedMembership && masterRevision != "" && !dirty && !justPushed && !structuralChange && len(degradedInbounds) == 0 && len(adoptedInbounds) == 0 && len(syncFailedInbounds) == 0
+	settingsCache.compactForPostCommit(keepPostAttached)
 
 	if err := upsertNodeBaselines(tx, baselineChanges); err != nil {
 		return false, err
 	}
 	// Client reconciliation used the planned traffic values in memory. Lock
 	// the existing traffic rows only now, in snapshot order, before commit.
-	for _, write := range trafficWrites {
-		if err := write.apply(tx, now); err != nil {
-			return false, err
-		}
+	if err := applyNodeTrafficWrites(tx, trafficWrites, now); err != nil {
+		return false, err
 	}
 	for _, emails := range chunkStrings(slices.Sorted(maps.Keys(activatedEmails)), sqlInChunk) {
 		if err := liftActivatedClientRecordExpiries(tx.Model(&model.ClientRecord{}).Where("email IN ?", emails)); err != nil {
@@ -1626,20 +1995,54 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 		}
 	}
 
+	var legacyDomains map[string]legacyCounterDomain
+	if authority != nil {
+		locked := nodeRow
+		if !nodeLockedInTx {
+			locked, err = loadLockedNodeScope(tx, sampledNode)
+			if err != nil {
+				return false, err
+			}
+		}
+		if !authority.permitsConfig(locked) {
+			return false, ErrStaleNodeAccountingSnapshot
+		}
+		legacyDomains, err = bindLegacyCounterDomains(tx, nodeID, authority.domains)
+		if err != nil {
+			return false, err
+		}
+		if authority.adopt && locked.InboundsAdoptedAt == 0 && len(fences.inbounds) == 0 {
+			if err := tx.Model(&model.Node{}).Where("id = ? AND inbounds_adopted_at = 0", nodeID).
+				UpdateColumn("inbounds_adopted_at", time.Now().Unix()).Error; err != nil {
+				return false, err
+			}
+		}
+	}
 	if err := tx.Commit().Error; err != nil {
-		return false, err
+		return false, nodeAccountingCommitError(db.Name(), err)
 	}
 	committed = true
+	if oversizeTags != nil {
+		logOversizeNodeInbounds(nodeID, oversizeTags)
+	}
+	for _, tag := range conflictingTags {
+		key := fmt.Sprintf("%d:%s", nodeID, tag)
+		if _, seen := reportedRemoteTagConflict.LoadOrStore(key, struct{}{}); !seen {
+			logger.Warningf("setRemoteTraffic: tag %q from node %d collides with an existing inbound even after the n%d- prefix — skipping (rename one side to remove the duplicate)", tag, nodeID, nodeID)
+		}
+	}
+	for _, tag := range resolvedTags {
+		reportedRemoteTagConflict.Delete(fmt.Sprintf("%d:%s", nodeID, tag))
+	}
 	logger.Debugf("node traffic transaction: node_id=%d tx_ms=%d committed=true", nodeID, time.Since(txStarted).Milliseconds())
 	if adoptedSettingsChanged {
 		InvalidateSubData()
 	}
 
 	delete(s.snapshotMerges, nodeID)
-	// Filtered memberships omit refused usage-only clients, so these claims
-	// must be validated again on each tick even when the catalog is unchanged.
-	cacheableClaims := len(claims.refused) == 0 && len(claims.shared) == 0 && len(claims.storedSubID) == 0
-	if cacheableClaims && trustedMembership && masterRevision != "" && !dirty && !justPushed && !structuralChange && len(degradedInbounds) == 0 && len(adoptedInbounds) == 0 && len(syncFailedInbounds) == 0 {
+	// Refused usage-only claims need revalidation on every tick; shared ownership
+	// is already part of masterSnapshotRevision and is rechecked before structural writes.
+	if len(fences.inbounds) == 0 && cacheableClaims && trustedMembership && masterRevision != "" && !dirty && !justPushed && !structuralChange && len(degradedInbounds) == 0 && len(adoptedInbounds) == 0 && len(syncFailedInbounds) == 0 {
 		var next *nodeMergeCache
 		validationErr := readNodeSnapshot(db, func(read *gorm.DB) error {
 			after, _, afterTrusted, err := masterSnapshotRevision(read, nodeID, snap, &nodeRow, selfKey)
@@ -1660,7 +2063,7 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 						valid = false
 						break
 					}
-					members, known := snapshotAttachedEmails(ib.Settings)
+					members, known := snapshotAttachedEmailsCached(ib.Settings, &settingsCache)
 					if !known {
 						valid = false
 						break
@@ -1712,9 +2115,26 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 		}
 	}
 
+	if authority != nil {
+		current, err := loadCurrentNodeScope(ctx, sampledNode)
+		if err != nil || current.ConfigDirty || current.ConfigDirtyAt != authority.dirtyAt ||
+			authority.phase != authority.fence.phase.Load() {
+			if poll != nil {
+				s.FailNodeOnlinePoll(*poll, "skipped")
+			}
+			return structuralChange, nil
+		}
+	}
 	if len(adoptedInbounds) > 0 || len(sweptTags) > 0 {
 		if mgr := runtime.GetManager(); mgr != nil {
-			if rt, rtErr := mgr.RuntimeFor(&nodeID); rtErr == nil {
+			var rt runtime.Runtime
+			var rtErr error
+			if authority != nil {
+				rt, rtErr = ScheduledRemote(ctx, mgr, sampledNode)
+			} else {
+				rt, rtErr = mgr.RuntimeFor(&nodeID)
+			}
+			if rtErr == nil {
 				if rem, ok := rt.(*runtime.Remote); ok {
 					for _, ib := range adoptedInbounds {
 						rem.RecordAdoptedInbound(ib)
@@ -1728,16 +2148,11 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 	}
 
 	ownOnlineTotal := reportedOwnOnlineTotal(snap, nodeRow.Guid)
-	_, ownOnlineReported := snap.OnlineTree[nodeRow.Guid]
-	available := ownOnlineReported || len(snap.OnlineTree) == 0 && snap.OnlineEmails != nil
 	var missingOnlineReason string
-	if !available || slices.Contains(snap.ActiveInboundTree[nodeRow.Guid], xray.PartialInboundActivityTag) {
-		missingOnlineReason = "unavailable"
-	}
 
 	// The online report outlives this merge, so it is cut first to the node's own clients.
 	if len(snap.OnlineTree) > 0 || len(snap.OnlineEmails) > 0 {
-		attached, err := nodeAttachedEmails(db, nodeID)
+		attached, err := nodeAttachedEmailSubset(db, nodeID, snapshotOnlineEmails(snap))
 		if err != nil {
 			logger.Warningf("setRemoteTraffic: load the clients of node %d failed, dropping its online report: %v", nodeID, err)
 			snap.OnlineTree = nil
@@ -1748,6 +2163,33 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 		}
 	}
 
+	publishNodeSnapshotOnline(ctx, poll, snap, nodeRow, tagToCentral, observedAt, ownOnlineTotal, missingOnlineReason)
+	if authority != nil {
+		authority.metrics = snap
+		authority.rememberLegacyCounters(nodeRow, legacyDomains)
+	}
+	return structuralChange, nil
+}
+
+func nodeSnapshotOriginKey(ib *model.Inbound, nodeGuid, selfKey string) string {
+	if ib.OriginNodeGuid != "" && ib.OriginNodeGuid != nodeGuid && len(ib.OriginNodeGuid) <= maxPanelGuidLen {
+		return ib.OriginNodeGuid
+	}
+	return selfKey
+}
+
+func publishNodeSnapshotOnline(ctx context.Context, poll *xray.NodeOnlinePoll, snap *runtime.TrafficSnapshot, nodeRow model.Node,
+	tagToCentral map[string]*model.Inbound, observedAt time.Time, ownOnlineTotal int, missingOnlineReason string,
+) {
+	nodeID := nodeRow.Id
+	selfKey := effectiveNodeKey(&nodeRow)
+	guidShared := nodeRow.Guid != "" && selfKey != nodeRow.Guid
+	originGuidFor := func(ib *model.Inbound) string { return nodeSnapshotOriginKey(ib, nodeRow.Guid, selfKey) }
+	_, ownOnlineReported := snap.OnlineTree[nodeRow.Guid]
+	available := ownOnlineReported || len(snap.OnlineTree) == 0 && snap.OnlineEmails != nil
+	if missingOnlineReason == "" && (!available || slices.Contains(snap.ActiveInboundTree[nodeRow.Guid], xray.PartialInboundActivityTag)) {
+		missingOnlineReason = "unavailable"
+	}
 	if process := currentXrayProcess(); process != nil {
 		hostedGuids := activeInboundGuidKeys(snap.Inbounds, tagToCentral, originGuidFor)
 		tree := snap.OnlineTree
@@ -1792,8 +2234,6 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 			poll.Publish(process, tree, activeTree, selfKey, ownOnlineTotal, observedAt, missingOnlineReason)
 		}
 	}
-
-	return structuralChange, nil
 }
 
 func (*InboundService) BeginNodeOnlinePoll(nodeID int) xray.NodeOnlinePoll {
@@ -1802,34 +2242,6 @@ func (*InboundService) BeginNodeOnlinePoll(nodeID int) xray.NodeOnlinePoll {
 
 func (*InboundService) FailNodeOnlinePoll(poll xray.NodeOnlinePoll, reason string) {
 	poll.Fail(currentXrayProcess(), reason)
-}
-
-func (s *InboundService) restartRemoteNodesOnDepletion(nodeIDs []int) {
-	restartOnDisable, err := (&SettingService{}).GetRestartXrayOnClientDepleted()
-	if err != nil {
-		logger.Warning("disableInvalidClients: get RestartXrayOnClientDepleted failed:", err)
-		return
-	}
-	if !restartOnDisable {
-		return
-	}
-	// Best-effort and never replayed: a hanging node must not hold the traffic poll.
-	common.GoRecover("restart-nodes-on-client-depletion", func() {
-		for _, nodeID := range nodeIDs {
-			nodeIDCopy := nodeID
-			rt, rtErr := runtime.GetManager().RuntimeFor(&nodeIDCopy)
-			if rtErr != nil {
-				logger.Warning("disableInvalidClients: get runtime for node", nodeID, "failed:", rtErr)
-				continue
-			}
-			ctx, cancel := nodePushContext()
-			rtErr = rt.RestartXray(ctx)
-			cancel()
-			if rtErr != nil {
-				logger.Warning("disableInvalidClients: restart xray on node", nodeID, "failed:", rtErr)
-			}
-		}
-	})
 }
 
 func (s *InboundService) GetOnlineClients() []string {
@@ -2001,6 +2413,15 @@ func reportedOwnOnlineTotal(snap *runtime.TrafficSnapshot, nodeGuid string) int 
 		distinct[email] = struct{}{}
 	}
 	return len(distinct)
+}
+
+func snapshotOnlineEmails(snap *runtime.TrafficSnapshot) []string {
+	var emails []string
+	emails = append(emails, snap.OnlineEmails...)
+	for _, list := range snap.OnlineTree {
+		emails = append(emails, list...)
+	}
+	return emails
 }
 
 // keepAttachedOnlineEmails cuts a node's online report to the clients linked to its inbounds,

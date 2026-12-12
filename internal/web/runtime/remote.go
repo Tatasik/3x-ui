@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strconv"
@@ -22,12 +23,14 @@ import (
 
 	"github.com/mhsanaei/3x-ui/v3/internal/amneziawg"
 	"github.com/mhsanaei/3x-ui/v3/internal/crypto/nodetoken"
+	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/logger"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/netsafe"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/wirecodec"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/entity"
+	"github.com/mhsanaei/3x-ui/v3/internal/web/snapshotdiag"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 )
 
@@ -84,13 +87,12 @@ func readCappedBody(r io.Reader, limit int64) ([]byte, error) {
 }
 
 type envelope struct {
-	Success    bool            `json:"success"`
-	Msg        string          `json:"msg"`
-	Obj        json.RawMessage `json:"obj"`
-	caps       []string
-	bodyBytes  int
-	headerTime time.Duration
-	bodyTime   time.Duration
+	Success     bool            `json:"success"`
+	Msg         string          `json:"msg"`
+	Code        string          `json:"code"`
+	Obj         json.RawMessage `json:"obj"`
+	caps        []string
+	configLimit int
 }
 
 type remoteHTTPError struct {
@@ -106,24 +108,31 @@ type remoteAPIError struct{ msg string }
 
 func (e *remoteAPIError) Error() string { return "remote: " + e.msg }
 
+type remoteRequestError struct{ error }
+
+func (e *remoteRequestError) Unwrap() error { return e.error }
+
 type remoteInterruptedError struct{ error }
 
 func (e *remoteInterruptedError) Unwrap() error { return e.error }
 
 func remoteIOError(err error) error {
 	var network net.Error
+	var dns *net.DNSError
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, net.ErrClosed) ||
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.EPIPE) || (errors.As(err, &network) && network.Timeout()) {
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) ||
+		(errors.As(err, &network) && network.Timeout()) || (errors.As(err, &dns) && dns.IsTemporary) {
 		return &remoteInterruptedError{err}
 	}
 	return err
 }
 
 type Remote struct {
-	node *model.Node
+	node        *model.Node
+	configLimit int // protected by mu
 
 	mu             sync.RWMutex
 	remoteIDByTag  map[string]int
@@ -133,20 +142,27 @@ type Remote struct {
 	// pushedFP holds the fingerprint of the last inbound wire payload successfully
 	// pushed, keyed by panel-side tag, so reconcile can skip re-sending an
 	// unchanged inbound. Guarded by mu; dropped with the Remote on node config change.
-	pushedFP map[string]pushedInboundState
-	// supportsZstd is learned from the node's X-3x-Node-Caps response header; once
-	// seen, config pushes to this node are zstd-compressed. Old nodes never set
-	// it, so they keep receiving plain bodies (mixed-version safe).
-	supportsZstd             bool
-	snapshotGate             chan struct{}
-	snapshotCapsEpoch        uint64
-	snapshotSeenCapsEpoch    uint64
-	snapshotRevision         string
-	snapshotGeneration       uint64
-	snapshotUnsupportedUntil time.Time
-	snapshotColdFailures     atomic.Uint32
-	snapshotStructure        *NodeSnapshotStructure
-	snapshotClients          map[int]snapshotClientIdentity
+	pushedFP               map[string]pushedInboundState
+	inboundRetries         map[string]inboundReconcileRetry
+	inboundRetryGeneration uint64
+	nextInboundReconcileID int
+	// supportsZstd follows the latest validated capability response.
+	supportsZstd              bool
+	snapshotGate              chan struct{}
+	snapshotEpochs            snapshotEpochs
+	snapshotSeenEpochs        snapshotEpochs
+	snapshotRevision          string
+	snapshotStructureRevision string
+	snapshotGeneration        uint64
+	snapshotUnsupportedUntil  time.Time
+	snapshotBudgetSteps       atomic.Uint32
+	// snapshotBudgetLearned: a full response has sized the window since the last reset.
+	// snapshotBudgetBase is the caller's normal window that the steps are counted from.
+	snapshotBudgetLearned atomic.Bool
+	snapshotBudgetBase    atomic.Int64
+	snapshotFastSuccesses uint8
+	snapshotStructure     *NodeSnapshotStructure
+	snapshotClients       map[int]snapshotClientIdentity
 	// nodeCaps is nil until the first response, even if that response advertises no capabilities.
 	nodeCaps []string
 
@@ -170,12 +186,13 @@ type RemoteInboundOption struct {
 
 func NewRemote(n *model.Node, r NodeEgressResolver) *Remote {
 	return &Remote{
-		node:           n,
-		snapshotGate:   make(chan struct{}, 1),
-		remoteIDByTag:  make(map[string]int),
-		adoptedAliases: make(map[string]string),
-		pushedFP:       make(map[string]pushedInboundState),
-		egressResolver: r,
+		node:                   n,
+		inboundRetryGeneration: database.ConnectionGeneration(),
+		snapshotGate:           make(chan struct{}, 1),
+		remoteIDByTag:          make(map[string]int),
+		adoptedAliases:         make(map[string]string),
+		pushedFP:               make(map[string]pushedInboundState),
+		egressResolver:         r,
 	}
 }
 
@@ -190,16 +207,37 @@ func (r *Remote) nodeSupportsZstd() bool {
 // recordCaps learns the node's capabilities from a response header so later
 // pushes can use the negotiated envelope.
 func (r *Remote) recordCaps(h http.Header) {
-	caps := strings.Split(h.Get(wirecodec.CapsHeader), ",")
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.recordCapsLocked(strings.Split(h.Get(wirecodec.CapsHeader), ","), advertisedConfigLimit(h.Get(wirecodec.ConfigLimitHeader)))
+}
+
+// Missing or invalid values restore the default; larger values cannot raise
+// the sender ceiling past its codec limit.
+func advertisedConfigLimit(raw string) int {
+	if limit, err := strconv.Atoi(raw); err == nil && limit > 0 {
+		return min(limit, wirecodec.MaxDecodedConfigBytes)
+	}
+	return 0
+}
+
+func (r *Remote) inboundConfigLimit() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.configLimit > 0 {
+		return r.configLimit
+	}
+	return wirecodec.MaxDecodedConfigBytes
+}
+
+func (r *Remote) recordCapsLocked(caps []string, configLimit int) {
 	if slices.Contains(caps, wirecodec.CapTrafficSnapshot) != slices.Contains(r.nodeCaps, wirecodec.CapTrafficSnapshot) {
-		r.snapshotCapsEpoch++
+		r.snapshotEpochs.capability++
+		r.forgetSnapshotBudget()
 	}
 	r.nodeCaps = caps
-	if slices.Contains(caps, wirecodec.CapZstd) {
-		r.supportsZstd = true
-	}
+	r.supportsZstd = slices.Contains(caps, wirecodec.CapZstd)
+	r.configLimit = configLimit
 }
 
 // requireAmneziaWGKernel refuses to push a kernel-mode AmneziaWG inbound to a
@@ -354,6 +392,27 @@ func (r *Remote) do(ctx context.Context, method, path string, body any) (*envelo
 }
 
 func (r *Remote) doWithTimeout(ctx context.Context, method, path string, body any, timeout time.Duration) (*envelope, error) {
+	return r.doScopedRequest(ctx, method, path, body, timeout, false)
+}
+
+func (r *Remote) doRequest(ctx context.Context, method, path string, body any, refuseRedirects bool) (*envelope, error) {
+	return r.doScopedRequest(ctx, method, path, body, remoteHTTPTimeout, refuseRedirects)
+}
+
+// compressConfigIfSmaller keeps the wire body within the same cap as the
+// decoded body, even when a zstd frame expands an incompressible request.
+func compressConfigIfSmaller(ctx context.Context, raw []byte) ([]byte, bool, error) {
+	compressed, err := wirecodec.CompressContext(ctx, raw)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(compressed) >= len(raw) {
+		return raw, false, nil
+	}
+	return compressed, true, nil
+}
+
+func (r *Remote) doScopedRequest(ctx context.Context, method, path string, body any, timeout time.Duration, refuseRedirects bool) (*envelope, error) {
 	// mtls nodes authenticate via the client certificate, so a bearer token is
 	// optional for them; every other mode still requires one.
 	if r.node.ApiToken == "" && r.node.TlsVerifyMode != "mtls" {
@@ -366,14 +425,23 @@ func (r *Remote) doWithTimeout(ctx context.Context, method, path string, body an
 	}
 	target := base + strings.TrimPrefix(path, "/")
 
+	inboundPush := isInboundConfigPush(method, path)
 	var (
-		bodyBytes   []byte
-		contentType string
+		bodyBytes          []byte
+		contentType        string
+		encodedConfigBytes int
 	)
 	switch b := body.(type) {
 	case nil:
 	case url.Values:
-		bodyBytes = []byte(b.Encode())
+		encoded := b.Encode()
+		if inboundPush {
+			encodedConfigBytes = len(encoded)
+			if limit := r.inboundConfigLimit(); encodedConfigBytes > limit {
+				return nil, &InboundConfigTooLargeError{EncodedBytes: encodedConfigBytes, LimitBytes: limit, Origin: inboundConfigLimitPreflight}
+			}
+		}
+		bodyBytes = []byte(encoded)
 		contentType = "application/x-www-form-urlencoded"
 	default:
 		buf, jerr := json.Marshal(b)
@@ -395,11 +463,10 @@ func (r *Remote) doWithTimeout(ctx context.Context, method, path string, body an
 	if bodyBytes != nil {
 		hashHex = wirecodec.Sha256Hex(bodyBytes)
 		if len(bodyBytes) >= zstdMinBodyBytes && r.nodeSupportsZstd() {
-			bodyBytes, err = wirecodec.CompressContext(ctx, bodyBytes)
+			bodyBytes, zstdEncoded, err = compressConfigIfSmaller(ctx, bodyBytes)
 			if err != nil {
 				return nil, err
 			}
-			zstdEncoded = true
 		}
 		reqBody = bytes.NewReader(bodyBytes)
 	}
@@ -419,6 +486,9 @@ func (r *Remote) doWithTimeout(ctx context.Context, method, path string, body an
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set(wirecodec.MasterPushHeader, "1")
+	if guid := currentMasterGuid(); guid != "" {
+		req.Header.Set(wirecodec.MasterGuidHeader, guid)
+	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -433,26 +503,81 @@ func (r *Remote) doWithTimeout(ctx context.Context, method, path string, body an
 	if err != nil {
 		return nil, err
 	}
-	if timeout > remoteHTTPTimeout {
-		scopedClient := *client
-		scopedClient.Timeout = timeout
-		client = &scopedClient
+	if timeout > remoteHTTPTimeout || refuseRedirects {
+		scoped := *client
+		if timeout > remoteHTTPTimeout {
+			scoped.Timeout = timeout
+		}
+		if refuseRedirects {
+			scoped.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		}
+		client = &scoped
 	}
 	started := time.Now()
+	var diagnostic *snapshotdiag.Attempt
+	compactSnapshot := strings.HasPrefix(path, "panel/api/inbounds/trafficSnapshot?")
+	if compactSnapshot {
+		diagnostic = snapshotdiag.From(ctx)
+	}
+	if diagnostic != nil {
+		diagnostic.Stage = "headers"
+		if diagnostic.Selected {
+			diagnostic.Requested = true
+			req.Header.Set(snapshotdiag.Header, diagnostic.Traceparent())
+		}
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) {
+				diagnostic.Connection.Store(int64(snapshotdiag.Measure(time.Since(started))))
+			},
+			GotFirstResponseByte: func() { diagnostic.FirstByte.Store(int64(snapshotdiag.Measure(time.Since(started)))) },
+		}))
+	}
+	if inboundPush {
+		if err := cctx.Err(); err != nil {
+			return nil, err
+		}
+		if attempt, _ := ctx.Value(inboundReconcileAttemptKey{}).(*bool); attempt != nil {
+			*attempt = true
+		}
+	}
 	resp, err := client.Do(req)
+	if diagnostic != nil {
+		diagnostic.Headers = snapshotdiag.Measure(time.Since(started))
+	}
 	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w", method, path, remoteIOError(err))
+		if inboundPush {
+			return nil, &remoteRequestError{inboundConfigTransportError{method, path, remoteIOError(err)}}
+		}
+		return nil, &remoteRequestError{fmt.Errorf("%s %s: %w", method, path, remoteIOError(err))}
 	}
 	headersAt := time.Now()
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		r.recordCaps(resp.Header)
+	if diagnostic != nil && diagnostic.Requested {
+		diagnostic.Acknowledged = resp.Header.Get(snapshotdiag.Header) == diagnostic.Traceparent()
 	}
-
 	// Validate status before reading a success payload: a non-OK response's
 	// body is never used beyond a short diagnostic, so don't let a node force us
 	// to buffer a large body just to return an HTTP error.
 	if resp.StatusCode != http.StatusOK {
+		if diagnostic != nil {
+			diagnostic.Stage = "status"
+		}
+		if inboundPush {
+			const maxInboundErrorBytes = 512
+			snippet, readErr := io.ReadAll(io.LimitReader(resp.Body, maxInboundErrorBytes+1))
+			if readErr != nil || len(snippet) > maxInboundErrorBytes {
+				snippet = nil
+			}
+			if resp.StatusCode == http.StatusRequestEntityTooLarge && encodedConfigBytes > 0 {
+				if rejection := parseInboundConfigRejection(snippet, resp.Header.Get(wirecodec.ConfigLimitHeader), encodedConfigBytes); rejection != nil {
+					r.mu.Lock()
+					r.configLimit = rejection.LimitBytes
+					r.mu.Unlock()
+					return nil, rejection
+				}
+			}
+			return nil, inboundConfigHTTPError(method, path, resp.StatusCode, snippet)
+		}
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, errBodyDiagBytes))
 		if msg := bytes.TrimSpace(snippet); len(msg) > 0 {
 			// %q quotes/escapes the untrusted node body so control characters or
@@ -469,28 +594,74 @@ func (r *Remote) doWithTimeout(ctx context.Context, method, path string, body an
 		return nil, fmt.Errorf("%s %s: %w (content-length %d, cap %d)", method, path, errRemoteResponseTooLarge, resp.ContentLength, maxRemoteResponseBytes)
 	}
 
-	raw, err := readCappedBody(resp.Body, maxRemoteResponseBytes)
+	var reader io.Reader = resp.Body
+	if diagnostic != nil {
+		diagnostic.Stage = "body"
+		reader = &snapshotBodyReader{Reader: reader, bytes: &diagnostic.Bytes}
+	}
+	raw, err := readCappedBody(reader, maxRemoteResponseBytes)
+	if diagnostic != nil {
+		diagnostic.Body = snapshotdiag.Measure(time.Since(headersAt))
+		diagnostic.BodyRead = "complete"
+		if err != nil {
+			diagnostic.BodyRead = "partial"
+		}
+	}
 	if err != nil {
 		if errors.Is(err, errRemoteResponseTooLarge) {
 			return nil, fmt.Errorf("%s %s: %w (cap %d bytes)", method, path, err, maxRemoteResponseBytes)
+		}
+		if inboundPush {
+			return nil, inboundConfigTransportError{method, path, remoteIOError(err)}
 		}
 		return nil, fmt.Errorf("read body: %w", remoteIOError(err))
 	}
 	bodyAt := time.Now()
 
+	if diagnostic != nil {
+		diagnostic.Stage = "envelope"
+		if err := ctx.Err(); err != nil {
+			return nil, &remoteInterruptedError{err}
+		}
+	}
 	var env envelope
-	if err := json.Unmarshal(raw, &env); err != nil {
+	err = json.Unmarshal(raw, &env)
+	if diagnostic != nil {
+		diagnostic.Envelope = snapshotdiag.Measure(time.Since(bodyAt))
+	}
+	if err != nil {
+		if inboundPush {
+			return nil, fmt.Errorf("%s %s: malformed inbound config response", method, path)
+		}
 		return nil, fmt.Errorf("decode envelope: %w", err)
 	}
 	env.caps = strings.Split(resp.Header.Get(wirecodec.CapsHeader), ",")
-	env.bodyBytes = len(raw)
-	env.headerTime = headersAt.Sub(started)
-	env.bodyTime = bodyAt.Sub(headersAt)
 	if !env.Success {
+		if inboundPush {
+			return nil, inboundConfigAPIError(method, path, env.Code, env.Msg)
+		}
 		env.Msg = truncateNodeMessage(env.Msg)
 		return &env, &remoteAPIError{msg: env.Msg}
 	}
+	// The compact snapshot caller publishes capabilities after validating
+	// the structure and counters for the current peer.
+	if compactSnapshot {
+		env.configLimit = advertisedConfigLimit(resp.Header.Get(wirecodec.ConfigLimitHeader))
+	} else {
+		r.recordCaps(resp.Header)
+	}
 	return &env, nil
+}
+
+type snapshotBodyReader struct {
+	io.Reader
+	bytes *int
+}
+
+func (r *snapshotBodyReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	*r.bytes += n
+	return n, err
 }
 
 func (r *Remote) resolveRemoteID(ctx context.Context, tag string) (int, error) {
@@ -564,6 +735,7 @@ func (r *Remote) cacheDel(tag string) {
 	defer r.mu.Unlock()
 	delete(r.remoteIDByTag, tag)
 	delete(r.pushedFP, tag)
+	delete(r.inboundRetries, tag)
 	r.catalogVersion++
 }
 
@@ -610,6 +782,7 @@ func (r *Remote) AddInbound(ctx context.Context, ib *model.Inbound) error {
 func (r *Remote) DelInbound(ctx context.Context, ib *model.Inbound) error {
 	id, err := r.resolveRemoteID(ctx, ib.Tag)
 	if errors.Is(err, errRemoteInboundNotFound) {
+		r.ForgetInbound(ib.Tag)
 		return nil
 	}
 	if err != nil {
@@ -681,30 +854,14 @@ func (r *Remote) ReconcileInboundRemark(ctx context.Context, target RemoteInboun
 // whether a push actually happened. This turns a full-fleet reconcile from "send
 // every inbound's full settings" into "send only what changed".
 func (r *Remote) ReconcileInbound(ctx context.Context, ib *model.Inbound, existsOnNode bool) (bool, error) {
-	if !existsOnNode {
-		r.ForgetInbound(ib.Tag)
-		err := r.AddInbound(ctx, ib)
-		return err == nil, err
-	}
-	fp := wireFingerprint(wireInbound(ib, r.node.Id))
-	r.mu.RLock()
-	prev, ok := r.pushedFP[ib.Tag]
-	r.mu.RUnlock()
-	if ok && prev.fingerprint == fp {
-		return false, nil
-	}
-	if err := r.UpdateInbound(ctx, ib, ib); err != nil {
-		return false, err
-	}
-	return true, nil
+	return r.reconcileInboundAt(ctx, ib, existsOnNode, time.Now)
 }
 
-// recordPushedInbound stamps the fingerprint after a full-payload push — the
-// only operation that proves the node holds the entire wire payload.
 func (r *Remote) recordPushedInbound(ib *model.Inbound) {
 	state := stampPushedInbound(ib, r.node.Id)
 	r.mu.Lock()
 	r.pushedFP[ib.Tag] = state
+	delete(r.inboundRetries, ib.Tag)
 	r.mu.Unlock()
 }
 
@@ -728,6 +885,10 @@ func (r *Remote) ForgetPushedInbound(tag string) {
 // ForgetInbound drops everything kept under an inbound the node no longer has, in either
 // tag form: a node rotating tags would otherwise grow these maps without bound.
 func (r *Remote) ForgetInbound(tag string) {
+	r.forgetInbound(tag, true)
+}
+
+func (r *Remote) forgetInbound(tag string, forgetRetry bool) {
 	prefix := nodeInboundTagPrefix(r.node.Id)
 	bare := strings.TrimPrefix(tag, prefix)
 	r.mu.Lock()
@@ -737,6 +898,9 @@ func (r *Remote) ForgetInbound(tag string) {
 		for _, form := range []string{t, prefix + t} {
 			delete(r.remoteIDByTag, form)
 			delete(r.pushedFP, form)
+			if forgetRetry {
+				delete(r.inboundRetries, form)
+			}
 		}
 	}
 	for central, nodeTag := range r.adoptedAliases {
@@ -753,13 +917,23 @@ func (r *Remote) ForgetInbound(tag string) {
 // AdoptInboundAlias records a deployed alias without mutating either panel.
 // The runtime association is rediscovered after a master restart.
 func (r *Remote) AdoptInboundAlias(ib *model.Inbound, remote RemoteInboundOption) {
-	state := stampPushedInbound(ib, r.node.Id)
+	r.mu.RLock()
+	established := r.adoptedAliases[ib.Tag] == remote.Tag
+	r.mu.RUnlock()
+	// Only a new association accepts the node's deployed payload as the desired
+	// one; re-stamping an established alias would hide every later master edit.
+	var adopted pushedInboundState
+	if !established {
+		adopted = stampPushedInbound(ib, r.node.Id)
+	}
 	r.mu.Lock()
 	r.remoteIDByTag[remote.Tag] = remote.Id
 	r.remoteIDByTag[ib.Tag] = remote.Id
 	r.adoptedAliases[ib.Tag] = remote.Tag
 	r.catalogVersion++
-	r.pushedFP[ib.Tag] = state
+	if !established {
+		r.pushedFP[ib.Tag] = adopted
+	}
 	r.mu.Unlock()
 }
 
@@ -801,6 +975,7 @@ type pushedInboundClient struct {
 }
 
 type pushedInboundState struct {
+	inboundID    int
 	fingerprint  string
 	clients      []pushedInboundClient
 	clientsKnown bool
@@ -812,6 +987,7 @@ func stampPushedInbound(ib *model.Inbound, nodeID int) pushedInboundState {
 	}
 	err := json.Unmarshal([]byte(ib.Settings), &settings)
 	return pushedInboundState{
+		inboundID:    ib.Id,
 		fingerprint:  wireFingerprint(wireInbound(ib, nodeID)),
 		clients:      settings.Clients,
 		clientsKnown: err == nil,
@@ -1090,6 +1266,59 @@ func (r *Remote) RestartXray(ctx context.Context) error {
 	return err
 }
 
+// SupportsDepletionCutoff distinguishes replay-safe receivers from legacy peers.
+func (r *Remote) SupportsDepletionCutoff(ctx context.Context, recheckLegacy bool) (bool, error) {
+	supported, err := r.nodeSupports(ctx, wirecodec.CapDepletionCutoff)
+	if err != nil || supported || !recheckLegacy {
+		return supported, err
+	}
+	if _, err := r.loadInboundCatalog(ctx, ""); err != nil {
+		return false, err
+	}
+	return r.nodeSupports(ctx, wirecodec.CapDepletionCutoff)
+}
+
+// ConfirmDepletionCutoff uses a separate route so a downgraded peer cannot
+// interpret a retry as an unconditional restart.
+func (r *Remote) ConfirmDepletionCutoff(ctx context.Context, guid string, emails []string) error {
+	_, err := r.doRequest(ctx, http.MethodPost, "panel/api/server/dropDepletedSessions", struct {
+		Guid   string   `json:"guid"`
+		Emails []string `json:"emails"`
+	}{Guid: guid, Emails: emails}, true)
+	return err
+}
+
+// TryLegacyDepletionCutoff forces one whole-core cutoff for unupgraded receivers.
+func (r *Remote) TryLegacyDepletionCutoff(ctx context.Context) (mayHaveDispatched bool, err error) {
+	var acquired, mayHaveWritten atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		// With a non-idempotent POST and no redirects, another attempt follows a known transport rejection.
+		GetConn: func(string) {
+			acquired.Store(false)
+			mayHaveWritten.Store(false)
+		},
+		GotConn:      func(httptrace.GotConnInfo) { acquired.Store(true) },
+		WroteHeaders: func() { mayHaveWritten.Store(true) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				mayHaveWritten.Store(true)
+			}
+		},
+		GotFirstResponseByte: func() { mayHaveWritten.Store(true) },
+	})
+	_, err = r.doRequest(ctx, http.MethodPost, "panel/api/server/restartXrayService", nil, true)
+	if err == nil {
+		return true, nil
+	}
+	var statusErr *remoteHTTPError
+	if errors.As(err, &statusErr) {
+		return statusErr.code != http.StatusUnauthorized && statusErr.code != http.StatusForbidden, err
+	}
+	// Cancellation can race a still-running transport write.
+	interrupted := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	return mayHaveWritten.Load() || (interrupted && acquired.Load()), err
+}
+
 func (r *Remote) RestartPanel(ctx context.Context) error {
 	_, err := r.do(ctx, http.MethodPost, "panel/api/setting/restartPanel", nil)
 	return err
@@ -1283,14 +1512,14 @@ func wireInbound(ib *model.Inbound, remoteNodeID int) url.Values {
 	v.Set("listen", ib.Listen)
 	v.Set("port", strconv.Itoa(ib.Port))
 	v.Set("protocol", string(ib.Protocol))
-	v.Set("settings", ib.Settings)
-	v.Set("streamSettings", sanitizeStreamSettingsForRemote(ib.StreamSettings))
+	v.Set("settings", compactConfigJSON(ib.Settings))
+	v.Set("streamSettings", compactConfigJSON(sanitizeStreamSettingsForRemote(ib.StreamSettings)))
 	tag := ib.Tag
 	if remoteNodeID > 0 {
 		tag = stripNodeInboundTagPrefix(remoteNodeID, tag)
 	}
 	v.Set("tag", tag)
-	v.Set("sniffing", ib.Sniffing)
+	v.Set("sniffing", compactConfigJSON(ib.Sniffing))
 	shareAddrStrategy := strings.TrimSpace(ib.ShareAddrStrategy)
 	switch shareAddrStrategy {
 	case "listen", "custom":
@@ -1310,6 +1539,15 @@ func wireInbound(ib *model.Inbound, remoteNodeID int) url.Values {
 	return v
 }
 
+// compactConfigJSON removes wire-only whitespace while retaining the original tokens.
+func compactConfigJSON(raw string) string {
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, []byte(raw)); err != nil {
+		return raw
+	}
+	return compact.String()
+}
+
 // sanitizeStreamSettingsForRemote strips file-based TLS certificate paths
 // from the StreamSettings before sending to a remote node, but ONLY when
 // inline certificate content (certificate / key) is also present in the same
@@ -1325,8 +1563,10 @@ func sanitizeStreamSettingsForRemote(streamSettings string) string {
 		return streamSettings
 	}
 
+	decoder := json.NewDecoder(strings.NewReader(streamSettings))
+	decoder.UseNumber()
 	var stream map[string]any
-	if err := json.Unmarshal([]byte(streamSettings), &stream); err != nil {
+	if err := decoder.Decode(&stream); err != nil || decoder.Decode(new(any)) != io.EOF {
 		return streamSettings
 	}
 

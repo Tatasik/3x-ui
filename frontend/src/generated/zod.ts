@@ -3,6 +3,12 @@ import { z } from 'zod';
 export const BlockerCodeSchema = z.string();
 export type BlockerCode = z.infer<typeof BlockerCodeSchema>;
 
+export const CategorySchema = z.string();
+export type Category = z.infer<typeof CategorySchema>;
+
+export const CountsSchema = z.lazy(() => InboundSummaryCountsSchema);
+export type Counts = z.infer<typeof CountsSchema>;
+
 export const DeletePendingReasonSchema = z.string();
 export type DeletePendingReason = z.infer<typeof DeletePendingReasonSchema>;
 
@@ -12,6 +18,9 @@ export type GeoKind = z.infer<typeof GeoKindSchema>;
 export const MasterClientCertProviderSchema = z.unknown();
 export type MasterClientCertProvider = z.infer<typeof MasterClientCertProviderSchema>;
 
+export const MasterGuidProviderSchema = z.unknown();
+export type MasterGuidProvider = z.infer<typeof MasterGuidProviderSchema>;
+
 export const OnlineAPISupportSchema = z.number().int();
 export type OnlineAPISupport = z.infer<typeof OnlineAPISupportSchema>;
 
@@ -20,6 +29,12 @@ export type ProcessState = z.infer<typeof ProcessStateSchema>;
 
 export const ProtocolSchema = z.string();
 export type Protocol = z.infer<typeof ProtocolSchema>;
+
+export const ReplicaRetireConflictSchema = z.string();
+export type ReplicaRetireConflict = z.infer<typeof ReplicaRetireConflictSchema>;
+
+export const RowSchema = z.lazy(() => InboundSummaryRowSchema);
+export type Row = z.infer<typeof RowSchema>;
 
 export const AllSettingSchema = z.object({
   datepicker: z.string(),
@@ -39,6 +54,7 @@ export const AllSettingSchema = z.object({
   externalTrafficInformInterval: z.number().int(),
   externalTrafficInformURI: z.string(),
   happLinkEnable: z.boolean(),
+  inboundListOrder: z.string(),
   ipLimitAllowlist: z.string(),
   ldapAutoCreate: z.boolean(),
   ldapAutoDelete: z.boolean(),
@@ -257,6 +273,7 @@ export const AllSettingViewSchema = z.object({
   hasWarpSecret: z.boolean(),
   hasWechatToken: z.boolean(),
   hasWechatWebhookURL: z.boolean(),
+  inboundListOrder: z.string(),
   ipLimitAllowlist: z.string(),
   ldapAutoCreate: z.boolean(),
   ldapAutoDelete: z.boolean(),
@@ -800,6 +817,13 @@ export const ClientSlimSchema = z.object({
 });
 export type ClientSlim = z.infer<typeof ClientSlimSchema>;
 
+export const ClientSubLinkIdentitySchema = z.object({
+  email: z.string(),
+  id: z.number().int(),
+  subId: z.string(),
+});
+export type ClientSubLinkIdentity = z.infer<typeof ClientSubLinkIdentitySchema>;
+
 export const ClientTrafficSchema = z.object({
   down: z.number().int(),
   email: z.string(),
@@ -1115,6 +1139,25 @@ export const InboundSchema = z.object({
 });
 export type Inbound = z.infer<typeof InboundSchema>;
 
+export const InboundBadgeClientSchema = z.object({
+  comment: z.string(),
+  email: z.string(),
+});
+export type InboundBadgeClient = z.infer<typeof InboundBadgeClientSchema>;
+
+export const InboundBadgePageSchema = z.object({
+  available: z.boolean(),
+  hasMore: z.boolean(),
+  items: z.array(z.lazy(() => InboundBadgeClientSchema)),
+  observedAt: z.number().int(),
+  page: z.number().int(),
+  pageSize: z.number().int(),
+  revision: z.string(),
+  stale: z.boolean(),
+  total: z.number().int(),
+});
+export type InboundBadgePage = z.infer<typeof InboundBadgePageSchema>;
+
 export const InboundClientIpsSchema = z.object({
   clientEmail: z.string(),
   id: z.number().int(),
@@ -1142,6 +1185,31 @@ export const InboundInfoPageSchema = z.object({
 });
 export type InboundInfoPage = z.infer<typeof InboundInfoPageSchema>;
 
+export const InboundMovePreviewSchema = z.object({
+  clientCount: z.number().int(),
+  inboundId: z.number().int(),
+  port: z.number().int(),
+  snapshotDigest: z.string(),
+  sourceAddress: z.string(),
+  sourceName: z.string(),
+  sourceNodeId: z.number().int(),
+  targetAddress: z.string(),
+  targetName: z.string(),
+  targetNodeId: z.number().int(),
+  wasEnabled: z.boolean(),
+});
+export type InboundMovePreview = z.infer<typeof InboundMovePreviewSchema>;
+
+export const InboundMoveStatusSchema = z.object({
+  inboundId: z.number().int(),
+  operationId: z.string(),
+  phase: z.string(),
+  sourceNodeId: z.number().int(),
+  step: z.string(),
+  targetNodeId: z.number().int(),
+});
+export type InboundMoveStatus = z.infer<typeof InboundMoveStatusSchema>;
+
 export const InboundOptionSchema = z.object({
   awgServer: z.lazy(() => ServerSettingsSchema).nullable().optional(),
   enable: z.boolean(),
@@ -1161,11 +1229,60 @@ export const InboundOptionSchema = z.object({
   tag: z.string(),
   tlsFlowCapable: z.boolean(),
   tuicServer: z.lazy(() => TuicServerSettingsSchema).nullable().optional(),
+  wgClientAllowedIPs: z.string().optional(),
   wgDns: z.string().optional(),
   wgMtu: z.number().int().optional(),
   wgPublicKey: z.string().optional(),
 });
 export type InboundOption = z.infer<typeof InboundOptionSchema>;
+
+export const InboundSummaryCountsSchema = z.object({
+  active: z.number().int(),
+  depleted: z.number().int(),
+  disabled: z.number().int(),
+  expiring: z.number().int(),
+  total: z.number().int(),
+});
+export type InboundSummaryCounts = z.infer<typeof InboundSummaryCountsSchema>;
+
+export const InboundSummaryFallbackSchema = z.object({
+  masterId: z.number().int(),
+  path: z.string(),
+});
+export type InboundSummaryFallback = z.infer<typeof InboundSummaryFallbackSchema>;
+
+export const InboundSummaryRowSchema = z.object({
+  counts: z.lazy(() => InboundSummaryCountsSchema),
+  down: z.number().int(),
+  enable: z.boolean(),
+  excludeFromSub: z.boolean(),
+  expiryTime: z.number().int(),
+  fallbackParent: z.lazy(() => InboundSummaryFallbackSchema).nullable().optional(),
+  id: z.number().int(),
+  lastTrafficResetTime: z.number().int(),
+  listen: z.string(),
+  network: z.string(),
+  nextRefreshAt: z.number().int().optional(),
+  nodeId: z.number().int().nullable().optional(),
+  observedAt: z.number().int().optional(),
+  online: z.number().int().nullable().optional(),
+  onlineAttribution: z.string(),
+  originNodeGuid: z.string(),
+  port: z.number().int(),
+  protocol: z.string(),
+  remark: z.string(),
+  security: z.string(),
+  shareAddr: z.string(),
+  shareAddrStrategy: z.string(),
+  subSortIndex: z.number().int(),
+  tag: z.string(),
+  total: z.number().int(),
+  trafficReset: z.string(),
+  trafficResetDay: z.number().int(),
+  udpSupported: z.boolean(),
+  up: z.number().int(),
+});
+export type InboundSummaryRow = z.infer<typeof InboundSummaryRowSchema>;
 
 export const InboundTrafficSummarySchema = z.object({
   down: z.number().int(),
@@ -1403,6 +1520,7 @@ export const NodeTrafficSnapshotV1Schema = z.object({
   onlineTree: z.record(z.string(), z.array(z.string())),
   revision: z.string(),
   structure: z.lazy(() => NodeSnapshotStructureSchema).nullable().optional(),
+  structureRevision: z.string().optional(),
   version: z.number().int(),
 });
 export type NodeTrafficSnapshotV1 = z.infer<typeof NodeTrafficSnapshotV1Schema>;
@@ -1583,6 +1701,7 @@ export const RemoteInboundOptionSchema = z.object({
 export type RemoteInboundOption = z.infer<typeof RemoteInboundOptionSchema>;
 
 export const ServerSettingsSchema = z.object({
+  clientAllowedIPs: z.string().optional(),
   contentPaddingAddition: z.string().optional(),
   disableCookies: z.boolean(),
   externalInterface: z.string().optional(),

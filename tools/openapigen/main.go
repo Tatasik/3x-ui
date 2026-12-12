@@ -85,6 +85,7 @@ func run(root, outDir string) error {
 				"Traffic",
 				"NodeOnlineObservation",
 			),
+			AliasAllow: setOf("OnlineAPISupport", "ProcessState"),
 		},
 		{
 			Path: resolveRel(root, "internal/xray/geodata"),
@@ -102,9 +103,19 @@ func run(root, outDir string) error {
 			StructAllow: setOf("NodeSnapshotAttachment", "NodeSnapshotStructure", "NodeInboundTraffic", "NodeClientTraffic", "NodeTrafficSnapshotV1", "RemoteInboundOption"),
 		},
 		{
+			Path:        resolveRel(root, "internal/web/inboundsummary"),
+			StructAllow: setOf("InboundSummaryRow", "InboundSummaryCounts", "InboundSummaryFallback"),
+		},
+		{
+			Path:        resolveRel(root, "internal/web/inbounddetails"),
+			StructAllow: setOf("InboundBadgeClient", "InboundBadgePage"),
+		},
+		{
 			Path: resolveRel(root, "internal/web/service"),
 			StructAllow: setOf(
 				"InboundOption",
+				"InboundMovePreview",
+				"InboundMoveStatus",
 				"InboundInfoPage",
 				"NetworkInterfaceOption",
 				"NetworkInterfacesResponse",
@@ -118,6 +129,7 @@ func run(root, outDir string) error {
 				"ClientRenewalPreview",
 				"ClientPageResponse",
 				"ClientEmailSuggestions",
+				"ClientSubLinkIdentity",
 				"AttachCandidate",
 				"AttachCandidatePage",
 				"GroupClientPage",
