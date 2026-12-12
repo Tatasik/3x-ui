@@ -142,11 +142,15 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /home/runner/.cache/gremlins
-          # Exact key changes with every commit; the prefix restore still salvages
-          # the per-package map entries whose test binary build ID did not change.
-          key: grem-testmap-${{ runner.os }}-${{ github.sha }}
+          # Per-bucket key: all 20 jobs finish a run against the same sha, so a
+          # shared key turns the cache save into a race that the fastest job
+          # (link, ~6 min, near-empty map) always wins and 19 bucket maps are
+          # lost. A per-bucket key lets each job keep its own test map; the
+          # prefix restore still salvages the per-package map entries whose
+          # test binary build ID did not change across runs.
+          key: grem-testmap-${{ runner.os }}-${{ matrix.name }}-${{ github.sha }}
           restore-keys: |
-            grem-testmap-${{ runner.os }}-
+            grem-testmap-${{ runner.os }}-${{ matrix.name }}-
       - name: Install gremlins
         run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.8.0
       - name: Run gremlins on ${{ matrix.name }}
