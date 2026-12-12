@@ -46,12 +46,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("report", help="gremlins dry-run JSON report")
     ap.add_argument("buckets", type=int, help="number of buckets")
-    ap.add_argument("--seconds-per-mutant", type=float, default=28.0,
-                    help="cost model for the timeout estimate. 19.3 s was the "
-                    "package-wide average, but the measured worst case for a "
-                    "root-heavy bucket is ~28 s (a mutant in the package root "
-                    "runs the whole 165-file test suite, a mutant in a "
-                    "subpackage only that subpackage's tests). Default 28. "
+    ap.add_argument("--seconds-per-mutant", type=float, default=14.3,
+                    help="cost model for the timeout estimate. Measured A/B on "
+                    "service-01 (453 viable mutants, ubuntu-latest): v0.6.0 "
+                    "29.4 s/mutant; v0.8.0 with --test-selection --map-workers 4 "
+                    "11.8 s/mutant warm / 14.3 s/mutant cold control. "
+                    "Default 14.3, the conservative v0.8.0 figure. "
                     "Re-measure after toolchain changes.")
     ap.add_argument("--setup-minutes", type=int, default=20,
                     help="per-job fixed overhead (checkout, toolchain, coverage "
