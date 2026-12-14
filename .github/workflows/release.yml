@@ -9,16 +9,12 @@ on:
       - main
     tags:
       - "v*.*.*"
-    paths:
-      - "**.go"
-      - "go.mod"
-      - "go.sum"
-      - "**.sh"
-      - "frontend/**"
-      - "x-ui.service.debian"
-      - "x-ui.service.arch"
-      - "x-ui.service.rhel"
-      - ".github/workflows/release.yml"
+    # No path filters here, deliberately. The dev channel publishes a rolling
+    # build of every main commit, and the panel's dev-channel updater compares
+    # commit hashes, not versions. If a docs/workflow-only merge skipped this
+    # workflow, dev-latest would lag behind the stable tag and the dev channel
+    # would offer a DOWNGRADE (an older panel build) as an "update". Tag pushes
+    # ignore path filters anyway, so stable releases are unaffected.
 
 jobs:
   build:
@@ -152,6 +148,8 @@ jobs:
           fetch -O geosite_IR.dat https://github.com/FDeghy/Iran-v2ray-rules/releases/latest/download/geosite.dat
           fetch -O geoip_RU.dat https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat
           fetch -O geosite_RU.dat https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat
+          fetch -O geoip_ROSCOM.dat https://github.com/hydraponique/roscomvpn-geoip/releases/latest/download/geoip.dat
+          fetch -O geosite_ROSCOM.dat https://github.com/hydraponique/roscomvpn-geosite/releases/latest/download/geosite.dat
           mv xray xray-linux-${{ matrix.platform }}
           # mtg-multi (MTProto sidecar) ships prebuilt release binaries whose
           # platform labels match our matrix, so download and unpack the matching
@@ -195,7 +193,17 @@ jobs:
           file: x-ui-linux-${{ matrix.platform }}.tar.gz*
           file_glob: true
           overwrite: true
-          prerelease: true
+          prerelease: false
+          # Used only when the action creates the release (tag pushed without a
+          # web-made release); a body edited on the release page is kept.
+          body: |
+            Стабильный релиз форка 3x-ui для RoscomVPN (репозиторий Tatasik/3x-ui).
+
+            Все архивы собраны GitHub Actions из кода этого репозитория; рядом лежат контрольные суммы `*.sha256`.
+            Происхождение: [MHSanaei/3x-ui](https://github.com/MHSanaei/3x-ui) → [hydraponique/3x-ui](https://github.com/hydraponique/3x-ui) (RoscomVPN) → этот форк.
+            Установка: `bash <(curl -Ls https://raw.githubusercontent.com/Tatasik/3x-ui/main/install.sh)`
+
+            🤖 Ревью кода: PR-ы автоматически проверяет AI-ревьюер [CodeRabbit](https://github.com/apps/coderabbitai); Claude-интеграции из репозитория удалены.
 
   # =================================
   #  Windows Build
@@ -294,6 +302,8 @@ jobs:
           Invoke-WebRequest @retry -Uri "https://github.com/FDeghy/Iran-v2ray-rules/releases/latest/download/geosite.dat" -OutFile "geosite_IR.dat"
           Invoke-WebRequest @retry -Uri "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat" -OutFile "geoip_RU.dat"
           Invoke-WebRequest @retry -Uri "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat" -OutFile "geosite_RU.dat"
+          Invoke-WebRequest @retry -Uri "https://github.com/hydraponique/roscomvpn-geoip/releases/latest/download/geoip.dat" -OutFile "geoip_ROSCOM.dat"
+          Invoke-WebRequest @retry -Uri "https://github.com/hydraponique/roscomvpn-geosite/releases/latest/download/geosite.dat" -OutFile "geosite_ROSCOM.dat"
           Rename-Item xray.exe xray-windows-amd64.exe
 
           # mtg-multi (MTProto sidecar) publishes a prebuilt Windows binary, so
@@ -336,7 +346,15 @@ jobs:
           file: x-ui-windows-amd64.zip*
           file_glob: true
           overwrite: true
-          prerelease: true
+          prerelease: false
+          body: |
+            Стабильный релиз форка 3x-ui для RoscomVPN (репозиторий Tatasik/3x-ui).
+
+            Все архивы собраны GitHub Actions из кода этого репозитория; рядом лежат контрольные суммы `*.sha256`.
+            Происхождение: [MHSanaei/3x-ui](https://github.com/MHSanaei/3x-ui) → [hydraponique/3x-ui](https://github.com/hydraponique/3x-ui) (RoscomVPN) → этот форк.
+            Установка: `bash <(curl -Ls https://raw.githubusercontent.com/Tatasik/3x-ui/main/install.sh)`
+
+            🤖 Ревью кода: PR-ы автоматически проверяет AI-ревьюер [CodeRabbit](https://github.com/apps/coderabbitai); Claude-интеграции из репозитория удалены.
 
   # =================================
   #  Rolling dev channel (per-commit)
@@ -349,7 +367,12 @@ jobs:
   publish-dev:
     name: Publish rolling dev release
     needs: [build, build-windows]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # push to main is the steady-state trigger; workflow_dispatch on main lets
+    # us republish dev-latest manually (e.g. after the job's own triggers were
+    # changed) without cutting a dummy tag.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -383,12 +406,49 @@ jobs:
             return 1
           }
           short="${COMMIT::8}"
-          notes="Rolling development build — installs via the panel's Dev update channel.
+          notes="Скользящая сборка разработки — устанавливается через Dev-канал обновлений панели.
 
           commit=${COMMIT}
           built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
-          Automated per-commit build from main. Not a stable release."
+          Автоматическая сборка каждого коммита из main. Не является стабильным релизом.
+
+          🤖 Ревью кода: PR-ы автоматически проверяет AI-ревьюер CodeRabbit; Claude-интеграции из репозитория удалены."
+
+          # Stale-publication guard: dev builds can finish out of order (two main
+          # pushes, or a manual repair dispatch racing a fresh push). The
+          # dev-release group serializes publishing but would happily publish an
+          # OLDER commit last, moving dev-latest backwards; the panel's dev
+          # updater compares commit hashes, so users would be offered a
+          # downgrade. Only publish when this commit is a descendant of (or equal
+          # to) whatever dev-latest currently tracks. Fail-open on API errors so
+          # a transient GitHub hiccup can't permanently block publishing.
+          # Capture per attempt: `gh api --jq` can print a JSON error body to
+          # stdout on a failed attempt, and retry would concatenate it with a
+          # later success ("{\"message\":...\"}behind"), defeating the case match.
+          cmp_status=""
+          for attempt in 1 2 3 4 5; do
+            if cmp_status=$(gh api "repos/${GITHUB_REPOSITORY}/compare/dev-latest...${COMMIT}" --jq '.status' 2>/dev/null); then
+              break
+            fi
+            cmp_status=""
+            echo "compare attempt ${attempt} failed" >&2
+            [ "${attempt}" -lt 5 ] && sleep $((attempt * 5))
+          done
+          case "${cmp_status}" in
+            ahead|identical)
+              ;;
+            behind|diverged)
+              echo "::warning::candidate ${short} is '${cmp_status}' relative to published dev-latest; skipping stale publication"
+              exit 0
+              ;;
+            *)
+              # Empty means every attempt failed (a missing dev-latest tag gives
+              # 404 here — first dev release). Fail-open so a transient GitHub
+              # hiccup can't permanently block publishing.
+              echo "::warning::compare against dev-latest unavailable (status: '${cmp_status}'); publishing"
+              ;;
+          esac
 
           # Force-move the dev-latest tag to this commit so the release tracks it.
           git tag -f dev-latest "${COMMIT}"

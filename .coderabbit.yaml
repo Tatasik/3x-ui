@@ -1,0 +1,11 @@
+# CodeRabbit configuration: https://docs.coderabbit.ai/reference/configuration
+# CodeRabbit is installed as a GitHub App; it reviews pull requests
+# automatically and responds to @coderabbitai comments.
+reviews:
+  profile: chill
+  path_filters:
+    - '!frontend/src/generated/**'
+    - '!frontend/public/openapi.json'
+    - '!docs/public/openapi.json'
+    - '!**/package-lock.json'
+    - '!**/*.snap'
