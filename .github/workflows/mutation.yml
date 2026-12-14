@@ -31,7 +31,9 @@ jobs:
         include:
           - name: sub
             path: ./internal/sub/
-            timeout: 180
+            # sub measured 135 min in the Dec 13 nightly after the upstream sync
+            # kept growing internal/sub/; 240 leaves real headroom over 300-cap jobs.
+            timeout: 240
           - name: runtime
             path: ./internal/web/runtime/
             timeout: 60
