@@ -57,6 +57,9 @@ def _buckets_from_yaml(text):
 
 
 _YAML_COMMENT = re.compile(r"(^|\s)#.*$")
+# The whole scalar: matching quotes (or none) and then a delimiter or the end of the line,
+# so `service-1-disabled` is not read as `service-1`, and `service-10` is not `service-1`.
+_BUCKET_VALUE = re.compile(r"\bbucket:\s*(['\"]?)(service-\d+)\1(?=\s*(?:[,}\]]|$))")
 
 
 def _buckets_from_scan(text):
@@ -67,7 +70,7 @@ def _buckets_from_scan(text):
     out = set()
     for line in text.splitlines():
         line = _YAML_COMMENT.sub("", line)
-        out.update(re.findall(r"\bbucket:\s*['\"]?(service-\d+)['\"]?", line))
+        out.update(m[1] for m in _BUCKET_VALUE.findall(line))
     return out
 
 
