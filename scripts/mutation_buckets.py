@@ -48,25 +48,41 @@ def load():
 WORKFLOW = os.path.join(ROOT, ".github", "workflows", "mutation.yml")
 
 
-def workflow_buckets():
-    # Parse the matrix for real: a comment-aware line scan would still miss
-    # quoted values, and the plain regex also matched commented-out jobs, so a
-    # disabled bucket passed `check` while its files were never mutated.
-    try:
-        import yaml
-    except ImportError:
-        out = set()
-        with open(WORKFLOW) as fh:
-            for line in fh:
-                stripped = line.split("#", 1)[0].strip()
-                mm = re.fullmatch(r"bucket:\s*['\"]?(service-\d+)['\"]?", stripped)
-                if mm:
-                    out.add(mm.group(1))
-        return out
-    with open(WORKFLOW) as fh:
-        doc = yaml.safe_load(fh)
+def _buckets_from_yaml(text):
+    import yaml
+
+    doc = yaml.safe_load(text)
     include = doc["jobs"]["gremlins"]["strategy"]["matrix"]["include"]
     return {j["bucket"] for j in include if isinstance(j, dict) and "bucket" in j}
+
+
+_YAML_COMMENT = re.compile(r"(^|\s)#.*$")
+
+
+def _buckets_from_scan(text):
+    """PyYAML-free fallback. Comments are dropped first, so a disabled (commented-out) job
+    does not count, then every `bucket: service-N` is taken wherever it sits on the line:
+    the matrix jobs are flow mappings (`- { name: ..., bucket: service-1, ... }`), not one
+    key per line, and the value may be quoted."""
+    out = set()
+    for line in text.splitlines():
+        line = _YAML_COMMENT.sub("", line)
+        out.update(re.findall(r"\bbucket:\s*['\"]?(service-\d+)['\"]?", line))
+    return out
+
+
+def workflow_buckets(text=None, use_yaml=None):
+    """Buckets that have an active job in mutation.yml (PyYAML when installed, else a scan)."""
+    if text is None:
+        with open(WORKFLOW) as fh:
+            text = fh.read()
+    if use_yaml is None:
+        try:
+            import yaml  # noqa: F401
+            use_yaml = True
+        except ImportError:
+            use_yaml = False
+    return _buckets_from_yaml(text) if use_yaml else _buckets_from_scan(text)
 
 
 def check(m):
@@ -176,4 +192,5 @@ def main():
         sys.exit(1 if errs else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()
