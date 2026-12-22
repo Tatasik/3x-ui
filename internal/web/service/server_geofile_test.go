@@ -431,7 +431,7 @@ func TestUpdateGeofileFallsBackToTheReleaseBranch(t *testing.T) {
 		branch:       map[string]string{"geoip.dat": "last uploaded geoip"},
 	}})
 	binFolder := geofileTestEnv(t, map[string]geofileEntry{
-		"geoip.dat": {srv.URL + "/a", "geoip.dat", "geoip.dat"},
+		"geoip.dat": {Repo: srv.URL + "/a", Asset: "geoip.dat", FileName: "geoip.dat"},
 	})
 
 	var restarted bool
@@ -460,7 +460,7 @@ func TestUpdateGeofileNamesBothSourcesWhenTheBranchFailsToo(t *testing.T) {
 		emptyRelease: true,
 	}})
 	binFolder := geofileTestEnv(t, map[string]geofileEntry{
-		"geoip.dat": {srv.URL + "/a", "geoip.dat", "geoip.dat"},
+		"geoip.dat": {Repo: srv.URL + "/a", Asset: "geoip.dat", FileName: "geoip.dat"},
 	})
 
 	var restarted bool
@@ -589,7 +589,7 @@ func serveGeoipIR(t *testing.T, upstream fakeUpstream) (release func()) {
 	upstream.repo = "ir"
 	srv, _, release := heldGeofileServer(t, []fakeUpstream{upstream})
 	original := geofileAllowlist
-	geofileAllowlist = map[string]geofileEntry{"geoip_IR.dat": {srv.URL + "/ir", "geoip.dat", "geoip_IR.dat"}}
+	geofileAllowlist = map[string]geofileEntry{"geoip_IR.dat": {Repo: srv.URL + "/ir", Asset: "geoip.dat", FileName: "geoip_IR.dat"}}
 	t.Cleanup(func() { geofileAllowlist = original })
 	return release
 }

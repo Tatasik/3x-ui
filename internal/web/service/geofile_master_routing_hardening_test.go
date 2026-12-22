@@ -59,7 +59,7 @@ func TestInstallGeofilesStalledBodyTimesOutAndReleasesInFlight(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	binFolder := geofileTestEnv(t, map[string]geofileEntry{
-		"geoip_IR.dat": {srv.URL + "/slow", "geoip.dat", "geoip_IR.dat"},
+		"geoip_IR.dat": {Repo: srv.URL + "/slow", Asset: "geoip.dat", FileName: "geoip_IR.dat"},
 	})
 	unsetXrayAssetLocation(t)
 
@@ -154,7 +154,7 @@ func TestInstallGeofilesFallsBackToBranchOnPerAttemptTimeout(t *testing.T) {
 			})
 			srv := httptest.NewServer(mux)
 			t.Cleanup(srv.Close)
-			bin := geofileTestEnv(t, map[string]geofileEntry{"geoip.dat": {srv.URL + "/a", "geoip.dat", "geoip.dat"}})
+			bin := geofileTestEnv(t, map[string]geofileEntry{"geoip.dat": {Repo: srv.URL + "/a", Asset: "geoip.dat", FileName: "geoip.dat"}})
 			var restarted bool
 			restartStub(t, &restarted)
 			if err := (&ServerService{}).UpdateGeofile("geoip.dat"); err != nil {
@@ -186,7 +186,7 @@ func TestInstallGeofilesSkipsBranchFallbackWhenParentCanceled(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := (&ServerService{}).stageGeofileRelease(ctx, srv.Client(), []geofileEntry{{srv.URL + "/a", "geoip.dat", "geoip.dat"}}, dir, dir)
+		_, err := (&ServerService{}).stageGeofileRelease(ctx, srv.Client(), []geofileEntry{{Repo: srv.URL + "/a", Asset: "geoip.dat", FileName: "geoip.dat"}}, dir, dir)
 		done <- err
 	}()
 	awaitGeofileBarrier(t, started, "release metadata request")
@@ -367,8 +367,8 @@ func TestGeofileSharedFetchPartialBatchFailureAllowsSuccessfulUpstreamWaiter(t *
 	t.Cleanup(srv.Close)
 	old := geofileAllowlist
 	geofileAllowlist = map[string]geofileEntry{
-		"geoip_IR.dat": {srv.URL + "/a", "geoip.dat", "geoip_IR.dat"},
-		"geoip_B.dat":  {srv.URL + "/b", "geoip.dat", "geoip_B.dat"},
+		"geoip_IR.dat": {Repo: srv.URL + "/a", Asset: "geoip.dat", FileName: "geoip_IR.dat"},
+		"geoip_B.dat":  {Repo: srv.URL + "/b", Asset: "geoip.dat", FileName: "geoip_B.dat"},
 	}
 	t.Cleanup(func() {
 		xrayGeofileFetches.running.Wait()
@@ -531,7 +531,7 @@ func TestStageGeofileSlowSteadyStreamExceedingSingleIdleWindowSucceeds(t *testin
 	t.Cleanup(srv.Close)
 
 	binFolder := geofileTestEnv(t, map[string]geofileEntry{
-		"geoip.dat": {srv.URL + "/slow", "geoip.dat", "geoip.dat"},
+		"geoip.dat": {Repo: srv.URL + "/slow", Asset: "geoip.dat", FileName: "geoip.dat"},
 	})
 	var restarted bool
 	restartStub(t, &restarted)
@@ -597,7 +597,7 @@ func TestStageGeofileRejectsOversizedBody(t *testing.T) {
 			t.Cleanup(srv.Close)
 
 			binFolder := geofileTestEnv(t, map[string]geofileEntry{
-				"geoip.dat": {srv.URL + "/a", "geoip.dat", "geoip.dat"},
+				"geoip.dat": {Repo: srv.URL + "/a", Asset: "geoip.dat", FileName: "geoip.dat"},
 			})
 			var restarted bool
 			restartStub(t, &restarted)
@@ -667,7 +667,7 @@ func heldGeoipIRServer(t *testing.T, payload string) (downloadStarted <-chan str
 
 	origAllowlist := geofileAllowlist
 	geofileAllowlist = map[string]geofileEntry{
-		"geoip_IR.dat": {srv.URL + "/ir", "geoip.dat", "geoip_IR.dat"},
+		"geoip_IR.dat": {Repo: srv.URL + "/ir", Asset: "geoip.dat", FileName: "geoip_IR.dat"},
 	}
 	// Register release last (LIFO) so it unblocks downloads before Wait runs.
 	t.Cleanup(func() {
