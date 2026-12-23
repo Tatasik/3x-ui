@@ -2,21 +2,26 @@
 """Guard a gremlins mutation report and process exit code.
 
 Fails on a non-zero, missing or unparsable exit code, a missing report without
-the exact no-mutants marker in the log, or an empty/malformed/foreign report.
-Status counts are recounted from files[].mutations[] and compared with the
-top-level counters; ERRORED / TIMED OUT mutants only warn. Exit: 0 OK, 1 FAIL.
+the exact no-mutants marker in the log, an empty/malformed/foreign report, or
+an unsupported schema_version. Status counts are recounted from
+files[].mutations[] and compared with the top-level counters; ERRORED,
+TIMED OUT, RUN TIMED OUT and FLAKY mutants only warn. Exit: 0 OK, 1 FAIL.
 """
 import argparse
 import json
 import sys
 
+SCHEMA_VERSION = 1
 MUTATION_STATUSES = {"KILLED", "LIVED", "NOT COVERED", "NOT VIABLE",
-                     "RUNNABLE", "TIMED OUT", "ERRORED", "SKIPPED"}
+                     "RUNNABLE", "TIMED OUT", "ERRORED", "SKIPPED",
+                     "RUN TIMED OUT", "FLAKY"}
 NO_MUTANTS_MARKER = "No mutants in scope: nothing was tested."
 COUNTERS = (("mutants_total", None), ("mutants_killed", "KILLED"),
             ("mutants_lived", "LIVED"), ("mutants_not_covered", "NOT COVERED"),
             ("mutants_not_viable", "NOT VIABLE"),
-            ("mutants_timed_out", "TIMED OUT"), ("mutants_errored", "ERRORED"))
+            ("mutants_timed_out", "TIMED OUT"),
+            ("mutants_run_timed_out", "RUN TIMED OUT"),
+            ("mutants_errored", "ERRORED"), ("mutants_flaky", "FLAKY"))
 
 
 def _mutant_id(file_name, m):
@@ -33,7 +38,9 @@ def _classify(doc):
     files = doc.get("files")
     if not isinstance(files, list):
         return "FOREIGN", {"structure_problems": ["no 'files' array"]}
-    problems, counts, errored, timed_out, n_files = [], {}, [], [], 0
+    problems, counts, errored, timed_out, run_timed_out, flaky = \
+        [], {}, [], [], [], []
+    n_files = 0
     for entry in files:
         if not isinstance(entry, dict) or "file_name" not in entry:
             problems.append("files[] entry without file_name")
@@ -59,6 +66,14 @@ def _classify(doc):
                 errored.append(_mutant_id(entry["file_name"], m))
             elif status == "TIMED OUT":
                 timed_out.append(_mutant_id(entry["file_name"], m))
+            elif status == "RUN TIMED OUT":
+                run_timed_out.append(_mutant_id(entry["file_name"], m))
+            elif status == "FLAKY":
+                flaky.append(_mutant_id(entry["file_name"], m))
+    schema = doc.get("schema_version")
+    if schema != SCHEMA_VERSION:
+        problems.append("unsupported schema_version %r (expected %d)"
+                        % (schema, SCHEMA_VERSION))
     discrepancies = []
     for key, status in COUNTERS:
         if key in doc:
@@ -71,6 +86,7 @@ def _classify(doc):
     details = {"files": n_files, "mutations_total": total,
                "status_counts": dict(sorted(counts.items())),
                "errored": errored, "timed_out": timed_out,
+               "run_timed_out": run_timed_out, "flaky": flaky,
                "structure_problems": problems,
                "counter_discrepancies": discrepancies,
                "elapsed_time": doc.get("elapsed_time"),
@@ -83,7 +99,9 @@ def _classify(doc):
                             "gremlins fields (mutants_total, test_efficacy)")
             return "MALFORMED", details
         return "NO_MUTANTS_OK", details
-    return ("EXEC_ERRORS" if errored or timed_out else "VALID"), details
+    if errored or timed_out or run_timed_out or flaky:
+        return "EXEC_ERRORS", details
+    return "VALID", details
 
 
 def guard(report_path, log_path, gremlins_exit):
@@ -142,9 +160,14 @@ def guard(report_path, log_path, gremlins_exit):
     if verdict == "EXEC_ERRORS":
         lines += ["  ERRORED: %s" % details["errored"],
                   "  TIMED OUT: %s" % details["timed_out"]]
+        if details["run_timed_out"]:
+            lines += ["  RUN TIMED OUT: %s" % details["run_timed_out"]]
+        if details["flaky"]:
+            lines += ["  FLAKY: %s" % details["flaky"]]
         lines.insert(0, "WARN: execution errors present (ERRORED=%d, "
-                        "TIMED OUT=%d)"
-                     % (len(details["errored"]), len(details["timed_out"])))
+                        "TIMED OUT=%d, RUN TIMED OUT=%d, FLAKY=%d)"
+                     % (len(details["errored"]), len(details["timed_out"]),
+                        len(details["run_timed_out"]), len(details["flaky"])))
     return True, verdict, details, lines
 
 

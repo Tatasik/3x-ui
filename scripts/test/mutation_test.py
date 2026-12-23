@@ -32,10 +32,12 @@ def _write(path, text):
 
 
 def _doc(files, **top):
-    base = {"mutants_total": 0, "mutants_killed": 0, "mutants_lived": 0,
-            "mutants_not_covered": 0, "mutants_not_viable": 0,
-            "mutants_timed_out": 0, "mutants_errored": 0, "elapsed_time": 1.0,
-            "test_efficacy": 0.0, "files": files}
+    base = {"schema_version": 1, "mutants_total": 0, "mutants_killed": 0,
+            "mutants_lived": 0, "mutants_not_covered": 0,
+            "mutants_not_viable": 0, "mutants_timed_out": 0,
+            "mutants_run_timed_out": 0, "mutants_errored": 0,
+            "mutants_flaky": 0, "elapsed_time": 1.0, "test_efficacy": 0.0,
+            "files": files}
     base.update(top)
     return base
 
@@ -233,6 +235,98 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(details["status_counts"],
                          {"ERRORED": 1, "TIMED OUT": 1})
         self.assertTrue(any(line.startswith("WARN:") for line in lines))
+
+    def test_run_timed_out_is_valid_and_warns(self):
+        files = [{"file_name": "a.go", "mutations": [_mut("RUN TIMED OUT")]}]
+        _write(self.report_path, json.dumps(_doc(
+            files, mutants_total=1, mutants_run_timed_out=1)))
+        ok, verdict, details, lines = rg.guard(self.report_path, self.log_path,
+                                               0)
+        self.assertTrue(ok)
+        self.assertEqual(verdict, "EXEC_ERRORS")
+        self.assertEqual(details["status_counts"], {"RUN TIMED OUT": 1})
+        self.assertEqual(len(details["run_timed_out"]), 1)
+        self.assertEqual(details["timed_out"], [])
+        self.assertTrue(any(line.startswith("WARN:") for line in lines))
+        self.assertTrue(any("RUN TIMED OUT" in line for line in lines))
+
+    def test_flaky_is_valid_and_warns(self):
+        files = [{"file_name": "a.go", "mutations": [_mut("FLAKY")]}]
+        _write(self.report_path, json.dumps(_doc(
+            files, mutants_total=1, mutants_flaky=1)))
+        ok, verdict, details, lines = rg.guard(self.report_path, self.log_path,
+                                               0)
+        self.assertTrue(ok)
+        self.assertEqual(verdict, "EXEC_ERRORS")
+        self.assertEqual(details["status_counts"], {"FLAKY": 1})
+        self.assertTrue(any(line.startswith("WARN:") for line in lines))
+        self.assertTrue(any("FLAKY" in line for line in lines))
+
+    def test_timed_out_and_run_timed_out_are_tracked_apart(self):
+        to = _mut("TIMED OUT")
+        rto = _mut("RUN TIMED OUT")
+        rto["index"] = 2
+        files = [{"file_name": "a.go", "mutations": [to, rto]}]
+        _write(self.report_path, json.dumps(_doc(
+            files, mutants_total=2, mutants_timed_out=1,
+            mutants_run_timed_out=1)))
+        ok, verdict, details, _ = rg.guard(self.report_path, self.log_path, 0)
+        self.assertTrue(ok)
+        self.assertEqual(verdict, "EXEC_ERRORS")
+        self.assertEqual(details["status_counts"],
+                         {"TIMED OUT": 1, "RUN TIMED OUT": 1})
+        self.assertEqual(len(details["timed_out"]), 1)
+        self.assertEqual(len(details["run_timed_out"]), 1)
+        self.assertNotEqual(details["timed_out"], details["run_timed_out"])
+
+    def test_new_counters_mismatch_is_reported(self):
+        files = [{"file_name": "a.go", "mutations": [_mut("RUN TIMED OUT")]}]
+        _write(self.report_path, json.dumps(_doc(
+            files, mutants_total=1, mutants_run_timed_out=0)))
+        ok, verdict, details, _ = rg.guard(self.report_path, self.log_path, 0)
+        self.assertTrue(ok)
+        self.assertEqual(
+            details["counter_discrepancies"],
+            ["mutants_run_timed_out: report says 0, mutations[] recount "
+             "gives 1"])
+
+    def test_unknown_status_fails(self):
+        files = [{"file_name": "a.go", "mutations": [_mut("SOMETHING NEW")]}]
+        _write(self.report_path, json.dumps(_doc(files, mutants_total=1)))
+        ok, verdict, _, _ = rg.guard(self.report_path, self.log_path, 0)
+        self.assertFalse(ok)
+        self.assertEqual(verdict, "MALFORMED")
+
+    def test_mutants_total_counts_every_status(self):
+        statuses = ["KILLED", "LIVED", "NOT COVERED", "RUN TIMED OUT"]
+        files = [{"file_name": "a.go", "mutations": [_mut(s) for s in statuses]}]
+        _write(self.report_path, json.dumps(_doc(
+            files, mutants_total=4, mutants_killed=1, mutants_lived=1,
+            mutants_not_covered=1, mutants_run_timed_out=1)))
+        ok, verdict, details, _ = rg.guard(self.report_path, self.log_path, 0)
+        self.assertTrue(ok)
+        self.assertEqual(verdict, "EXEC_ERRORS")
+        self.assertEqual(details["mutations_total"], 4)
+        self.assertEqual(details["counter_discrepancies"], [])
+
+    def test_schema_version_is_required(self):
+        files = [{"file_name": "a.go", "mutations": [_mut("KILLED")]}]
+        for schema, expected_ok in ((1, True), (None, False), (0, False),
+                                    (2, False), ("1", False)):
+            doc = _doc(files, mutants_total=1, mutants_killed=1)
+            if schema is None:
+                del doc["schema_version"]
+            else:
+                doc["schema_version"] = schema
+            _write(self.report_path, json.dumps(doc))
+            ok, verdict, details, _ = rg.guard(self.report_path,
+                                               self.log_path, 0)
+            self.assertEqual(ok, expected_ok, "schema_version=%r" % (schema,))
+            if not expected_ok:
+                self.assertEqual(verdict, "MALFORMED")
+                self.assertTrue(any("schema_version" in p for p in
+                                    details["structure_problems"]),
+                                "schema_version=%r" % (schema,))
 
 
 if __name__ == "__main__":

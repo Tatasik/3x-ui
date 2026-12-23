@@ -57,7 +57,7 @@ jobs:
           restore-keys: |
             grem-testmap-${{ runner.os }}-${{ matrix.name }}-
       - name: Install gremlins
-        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.8.0
+        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.10.1
       - name: Run gremlins on ${{ matrix.name }}
         id: gremlins
         env:
@@ -66,7 +66,7 @@ jobs:
           EXCLUDE: ${{ matrix.exclude }}
         run: |
           set -o pipefail
-          ARGS=(--test-selection --map-workers 4 --test-memory-limit 2G -o "$OUT")
+          ARGS=(--test-selection --test-map-workers 4 --test-memory-limit 2G -o "$OUT")
           if [ -n "$EXCLUDE" ]; then
             ARGS+=(-E "$EXCLUDE")
           fi
@@ -123,7 +123,7 @@ jobs:
           restore-keys: |
             grem-testmap-${{ runner.os }}-service-${{ matrix.bucket-index }}-
       - name: Install gremlins
-        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.8.0
+        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.10.1
       - name: Run gremlins on service-${{ matrix.bucket-index }}
         id: gremlins
         env:
@@ -132,7 +132,7 @@ jobs:
         run: |
           set -o pipefail
           EXCLUDE="$(python3 scripts/mutation_buckets.py exclude .github/mutation/service-buckets.json ./internal/web/service/ "$BUCKET" --expect-buckets 12)"
-          ARGS=(--test-selection --map-workers 4 --test-memory-limit 2G -o "$OUT" -E "$EXCLUDE")
+          ARGS=(--test-selection --test-map-workers 4 --test-memory-limit 2G -o "$OUT" -E "$EXCLUDE")
           LOG_TMP="$RUNNER_TEMP/gremlins-$BUCKET.log"
           set +e
           gremlins unleash "${ARGS[@]}" ./internal/web/service/ 2>&1 | tee "$LOG_TMP"
