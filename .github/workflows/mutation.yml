@@ -57,7 +57,7 @@ jobs:
           restore-keys: |
             grem-testmap-${{ runner.os }}-${{ matrix.name }}-
       - name: Install gremlins
-        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.10.1
+        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.10.2
       - name: Run gremlins on ${{ matrix.name }}
         id: gremlins
         env:
@@ -123,7 +123,7 @@ jobs:
           restore-keys: |
             grem-testmap-${{ runner.os }}-service-${{ matrix.bucket-index }}-
       - name: Install gremlins
-        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.10.1
+        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.10.2
       - name: Run gremlins on service-${{ matrix.bucket-index }}
         id: gremlins
         env:
