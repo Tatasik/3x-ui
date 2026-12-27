@@ -57,9 +57,9 @@ jobs:
     env:
       GO_CACHE: test
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - &setup-go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         id: setup-go
         with:
           go-version-file: go.mod
@@ -69,7 +69,7 @@ jobs:
       - &restore-go-cache
         name: Restore the Go module and build cache
         id: go-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ${{ steps.setup-go.outputs.GOMODCACHE }}
@@ -108,7 +108,7 @@ jobs:
       - &save-go-cache
         name: Save the Go module and build cache
         if: ${{ steps.go-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ${{ steps.setup-go.outputs.GOMODCACHE }}
@@ -136,7 +136,7 @@ jobs:
       XUI_DB_TYPE: postgres
       XUI_DB_DSN: "host=127.0.0.1 port=5432 user=postgres password=postgres dbname=xui_durable sslmode=disable"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - *setup-go
       - *restore-go-cache
       - name: Stub internal/web/dist for go:embed
@@ -762,7 +762,7 @@ jobs:
       GO_CACHE: test
       XUI_TEST_PG_DSN: "host=127.0.0.1 port=5432 user=postgres password=postgres dbname=xui_scratch sslmode=disable"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - *setup-go
       - *restore-go-cache
       - name: Stub internal/web/dist for go:embed
@@ -817,7 +817,7 @@ jobs:
       XUI_TEST_PG_DSN: "postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable"
       XUI_DB_DSN: "postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - *setup-go
       - *restore-go-cache
       - name: Stub internal/web/dist for go:embed
@@ -934,7 +934,7 @@ jobs:
     env:
       GO_CACHE: test
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - *setup-go
       - *restore-go-cache
       - name: Stub internal/web/dist for go:embed
@@ -963,9 +963,9 @@ jobs:
   codegen:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - *setup-go
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
       - name: Regenerate schemas, examples and OpenAPI
@@ -979,7 +979,7 @@ jobs:
   govulncheck:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - *setup-go
       - name: Stub internal/web/dist for go:embed
         run: mkdir -p internal/web/dist && touch internal/web/dist/.gitkeep
@@ -999,7 +999,7 @@ jobs:
     env:
       GO_CACHE: race
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - *setup-go
       - *restore-go-cache
       - name: Stub internal/web/dist for go:embed
@@ -1096,7 +1096,7 @@ jobs:
       # so one race cache serves all four.
       - name: Save the Go module and race build cache
         if: ${{ matrix.shard == 'remaining' && steps.go-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ${{ steps.setup-go.outputs.GOMODCACHE }}
@@ -1157,7 +1157,7 @@ jobs:
     env:
       GO_CACHE: node-e2e
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - *setup-go
       - *restore-go-cache
       - name: Build Node E2E binaries and pinned baselines
@@ -1297,7 +1297,7 @@ jobs:
           tar -C "$bin_dir" -cf - commit x-ui xray node-e2e.test \
             x-ui-node-baseline x-ui-node-baseline-xray x-ui-pre-upgrade x-ui-pre-upgrade-xray |
             gzip -1 > "$RUNNER_TEMP/node-e2e-binaries.tar.gz"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: node-e2e-binaries-${{ github.sha }}
           path: ${{ runner.temp }}/node-e2e-binaries.tar.gz
@@ -1317,7 +1317,7 @@ jobs:
       matrix: ${{ fromJSON(needs.node-e2e-build.outputs.sqlite) }}
     steps:
       - &node-e2e-download
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: node-e2e-binaries-${{ github.sha }}
           path: ${{ runner.temp }}
@@ -1401,7 +1401,7 @@ jobs:
     env:
       GO_CACHE: test
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - *setup-go
       - *restore-go-cache
       - name: Real core end to end
@@ -1418,7 +1418,7 @@ jobs:
     env:
       GO_CACHE: fuzz
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - *setup-go
       - *restore-go-cache
       - name: Stub internal/web/dist for go:embed
@@ -1435,13 +1435,13 @@ jobs:
     env:
       GO_CACHE: test
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - *setup-go
       - *restore-go-cache
       - name: Stub internal/web/dist for go:embed
         run: mkdir -p internal/web/dist && touch internal/web/dist/.gitkeep
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
           # Pinned: "latest" let the lint result drift between runs, so the same
           # commit could pass today and fail tomorrow on a new upstream release.
@@ -1454,7 +1454,7 @@ jobs:
   shell-lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - *setup-go
       - name: Mutation helper unit tests
         run: |
@@ -1496,8 +1496,8 @@ jobs:
     # Keep browser dependencies stable across ubuntu-latest image migrations.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
           cache: npm
