@@ -2,22 +2,33 @@ name: Release 3X-UI
 
 on:
   workflow_dispatch:
-  # Only main (dev channel) and version tags ship binaries; build any other
-  # branch on demand via workflow_dispatch.
+  # Dev channel: a rolling build of every push to main.
   push:
     branches:
       - main
-    tags:
-      - "v*.*.*"
     # No path filters here, deliberately. The dev channel publishes a rolling
     # build of every main commit, and the panel's dev-channel updater compares
     # commit hashes, not versions. If a docs/workflow-only merge skipped this
     # workflow, dev-latest would lag behind the stable tag and the dev channel
-    # would offer a DOWNGRADE (an older panel build) as an "update". Tag pushes
-    # ignore path filters anyway, so stable releases are unaffected.
+    # would offer a DOWNGRADE (an older panel build) as an "update".
+  # Binaries ship only for GitHub Releases created by the owner (stable or
+  # pre-release). The release always exists before this workflow runs, so
+  # upload-release-action only uploads assets — it never creates a release,
+  # and a pre-release can never be silently re-created as stable. (A release
+  # created by CI under GITHUB_TOKEN would not even trigger this workflow or
+  # docker.yml: events raised by GITHUB_TOKEN do not start workflow runs.)
+  release:
+    types: [published]
 
 jobs:
+  # Build all binaries. Runs for the dev channel (push to main), on demand
+  # (workflow_dispatch), and for owner-created releases. On the release event
+  # the checkout lands on the commit the release tag points to, and the
+  # non-tag stamping branch below is skipped because GITHUB_REF is refs/tags/*.
   build:
+    # Same dev-latest guard as docker.yml: a dev-latest release must never
+    # trigger a full binary build (publish-dev handles the dev channel).
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.release.tag_name != 'dev-latest'
     permissions:
       contents: write
     strategy:
@@ -190,30 +201,29 @@ jobs:
 
       - name: Upload files to GH release
         uses: svenstaro/upload-release-action@v2
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        # Uploads only for owner-created releases. workflow_dispatch must not
+        # upload: if the release did not exist, the action's create-fallback
+        # would mint a stable release under the panel version.
+        if: github.event_name == 'release'
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          tag: ${{ github.ref_name }}
+          # The tag of the release that fired the event — not github.ref_name.
+          tag: ${{ github.event.release.tag_name }}
           file: x-ui-linux-${{ matrix.platform }}.tar.gz*
           file_glob: true
           overwrite: true
-          prerelease: false
-          # Used only when the action creates the release (tag pushed without a
-          # web-made release); a body edited on the release page is kept.
-          body: |
-            Стабильный релиз форка 3x-ui для RoscomVPN (репозиторий Tatasik/3x-ui).
-
-            Все архивы собраны GitHub Actions из кода этого репозитория; рядом лежат контрольные суммы `*.sha256`.
-            Происхождение: [MHSanaei/3x-ui](https://github.com/MHSanaei/3x-ui) → [hydraponique/3x-ui](https://github.com/hydraponique/3x-ui) (RoscomVPN) → этот форк.
-            Установка: `bash <(curl -Ls https://raw.githubusercontent.com/Tatasik/3x-ui/main/install.sh)`
-
-            🤖 Ревью кода: PR-ы автоматически проверяет AI-ревьюер [CodeRabbit](https://github.com/apps/coderabbitai); Claude-интеграции из репозитория удалены.
+          # No `body` and no `prerelease` inputs. The release already exists
+          # (it fired this event), so the action only uploads assets: the
+          # owner's notes and the prerelease flag stay untouched. `overwrite`
+          # only replaces same-named assets, enabling safe re-runs.
 
   # =================================
   #  Windows Build
   # =================================
   build-windows:
     name: Build for Windows
+    # Same dev-latest guard as the Linux build above.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.release.tag_name != 'dev-latest'
     permissions:
       contents: write
     strategy:
@@ -343,22 +353,19 @@ jobs:
 
       - name: Upload files to GH release
         uses: svenstaro/upload-release-action@v2
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        # Uploads only for owner-created releases — same rule as the Linux
+        # upload above (workflow_dispatch must not create a release via the
+        # action's fallback).
+        if: github.event_name == 'release'
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          tag: ${{ github.ref_name }}
+          # The tag of the release that fired the event — not github.ref_name.
+          tag: ${{ github.event.release.tag_name }}
           file: x-ui-windows-amd64.zip*
           file_glob: true
           overwrite: true
-          prerelease: false
-          body: |
-            Стабильный релиз форка 3x-ui для RoscomVPN (репозиторий Tatasik/3x-ui).
-
-            Все архивы собраны GitHub Actions из кода этого репозитория; рядом лежат контрольные суммы `*.sha256`.
-            Происхождение: [MHSanaei/3x-ui](https://github.com/MHSanaei/3x-ui) → [hydraponique/3x-ui](https://github.com/hydraponique/3x-ui) (RoscomVPN) → этот форк.
-            Установка: `bash <(curl -Ls https://raw.githubusercontent.com/Tatasik/3x-ui/main/install.sh)`
-
-            🤖 Ревью кода: PR-ы автоматически проверяет AI-ревьюер [CodeRabbit](https://github.com/apps/coderabbitai); Claude-интеграции из репозитория удалены.
+          # No `body` and no `prerelease` inputs — same reason as the Linux
+          # upload above: assets only, notes and prerelease flag untouched.
 
   # =================================
   #  Rolling dev channel (per-commit)

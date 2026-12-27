@@ -6,12 +6,15 @@ permissions:
 
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - "v*.*.*"
+  release:
+    types: [published]
 
 jobs:
   build:
+    # The rolling dev-latest pre-release is published/edited on every push to
+    # main (release.yml publish-dev) and fires `release.published` too; it must
+    # not produce a Docker image.
+    if: github.event_name == 'workflow_dispatch' || github.event.release.tag_name != 'dev-latest'
     runs-on: ubuntu-latest
 
     steps:
@@ -19,16 +22,61 @@ jobs:
         with:
           submodules: true
 
+      # On `release.published` the release object is part of the event: the
+      # prerelease flag is authoritative and needs no API call. On
+      # workflow_dispatch there is no release context, so the release of the
+      # selected ref is looked up via the API, fail-closed: `latest` is only
+      # allowed on a confirmed `prerelease == false`; 404, API errors and
+      # unexpected responses all keep `latest` pinned. Version tags are
+      # published regardless; the tag name alone never decides.
+      - name: Allow latest from the release event
+        id: release_status
+        if: github.event_name == 'release'
+        run: |
+          if [[ "${{ github.event.release.prerelease }}" == "true" ]]; then
+            echo "::notice::Release ${{ github.event.release.tag_name }} is a pre-release: the 'latest' image tag stays pinned"
+          else
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Confirm the release may publish latest (manual run)
+        id: release_status_api
+        if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=""
+          rc=0
+          prerelease=$(gh api "repos/${{ github.repository }}/releases/tags/${{ github.ref_name }}" --jq '.prerelease' 2>/dev/null) || rc=$?
+          case "${prerelease}" in
+            false)
+              echo "latest=true" >> "$GITHUB_OUTPUT"
+              ;;
+            true)
+              echo "::notice::Release ${{ github.ref_name }} is a pre-release: the 'latest' image tag stays pinned"
+              ;;
+            *)
+              echo "::warning::Could not confirm the release status of ${{ github.ref_name }} (gh exit ${rc}, response '${prerelease:-<empty>}'): the 'latest' image tag stays pinned. Version tags are published as usual."
+              ;;
+          esac
+          exit 0
+
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@v6
         with:
           images: |
             ghcr.io/Tatasik/3x-ui
+          # metadata-action's automatic latest (flavor latest=auto would add it
+          # on every semver tag push, including pre-releases) is disabled; the
+          # only source of `latest` is the conditional raw entry below, gated on
+          # a confirmed non-prerelease release of the pushed tag.
+          flavor: latest=false
           tags: |
             type=ref,event=branch
             type=ref,event=tag
             type=semver,pattern={{version}}
+            type=raw,value=latest,enable=${{ steps.release_status.outputs.latest == 'true' || steps.release_status_api.outputs.latest == 'true' }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
