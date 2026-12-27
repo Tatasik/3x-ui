@@ -113,7 +113,7 @@ function routingProfile(): Record<string, unknown> {
 const NO_PRESET = 'Select';
 
 function shownPreset() {
-  const select = screen.getByRole('combobox').closest('.ant-select');
+  const select = screen.getByRole('combobox', { name: 'Routing Presets' }).closest('.ant-select');
   return select?.querySelector('.ant-select-content')?.textContent;
 }
 

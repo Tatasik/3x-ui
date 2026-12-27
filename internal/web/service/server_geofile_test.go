@@ -1641,7 +1641,7 @@ func TestRestartXrayLegacyUnscheduledGeodata(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 		origAllowlist := geofileAllowlist
-		geofileAllowlist = map[string]geofileEntry{"geoip_IR.dat": {srv.URL + "/ir", "geoip.dat", "geoip_IR.dat"}}
+		geofileAllowlist = map[string]geofileEntry{"geoip_IR.dat": {Repo: srv.URL + "/ir", Asset: "geoip.dat", FileName: "geoip_IR.dat"}}
 		t.Cleanup(func() { geofileAllowlist = origAllowlist })
 
 		writeTemplateGeodata(t, unscheduledGeoipIR)
@@ -1780,7 +1780,7 @@ func TestRealCoreStartsWithScheduledAndModernUnscheduledGeodata(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 		origAllowlist := geofileAllowlist
-		geofileAllowlist = map[string]geofileEntry{"geoip_IR.dat": {srv.URL + "/ir", "geoip.dat", "geoip_IR.dat"}}
+		geofileAllowlist = map[string]geofileEntry{"geoip_IR.dat": {Repo: srv.URL + "/ir", Asset: "geoip.dat", FileName: "geoip_IR.dat"}}
 		t.Cleanup(func() { geofileAllowlist = origAllowlist })
 
 		for _, rawGeodata := range []string{unscheduledGeoipIR, nullCronGeoipIR} {
