@@ -17,7 +17,7 @@ import {
   Tabs,
   message,
 } from 'antd';
-import { Controller, FormProvider, useForm, useWatch } from 'react-hook-form';
+import { FormProvider, useForm, useWatch } from 'react-hook-form';
 
 import {
   deriveWireguardPublicKey,
@@ -40,6 +40,8 @@ import {
   canEnableSniffing,
   canEnableStream,
   canEnableTls,
+  canEnableTlsFlow,
+  isProxyInbound,
   isSS2022,
 } from '@/lib/xray/protocol-capabilities';
 import {
@@ -50,7 +52,7 @@ import {
 } from '@/schemas/forms/inbound-form';
 import { FormField, rhfZodValidate } from '@/components/form/rhf';
 import { Protocols, TRAFFIC_RESETS } from '@/schemas/primitives';
-import { SockoptStreamSettingsSchema } from '@/schemas/protocols/stream/sockopt';
+import { newSockoptSettings } from '@/schemas/protocols/stream/sockopt';
 import { HysteriaStreamSettingsSchema } from '@/schemas/protocols/stream/hysteria';
 import {
   createHysteriaTlsSettingsWithDefaultCert,
@@ -196,6 +198,7 @@ interface InboundFormModalProps {
   open: boolean;
   onClose: () => void;
   onSaved: () => void;
+  isCurrentView?: () => boolean;
   mode: 'add' | 'edit';
   dbInbound: DBInbound | null;
   dbInbounds: DBInbound[];
@@ -254,6 +257,7 @@ export default function InboundFormModal({
   open,
   onClose,
   onSaved,
+  isCurrentView,
   mode,
   dbInbound,
   dbInbounds,
@@ -307,7 +311,8 @@ export default function InboundFormModal({
   const mixedUdpOn = (useWatch({ control, name: 'settings.udp' }) ?? false) as boolean;
   const network = (useWatch({ control, name: 'streamSettings.network' }) ?? '') as string;
   const security = (useWatch({ control, name: 'streamSettings.security' }) ?? 'none') as string;
-  const streamEnabled = canEnableStream({ protocol });
+  const proxyInbound = isProxyInbound(protocol);
+  const streamEnabled = proxyInbound || canEnableStream({ protocol });
   const sniffingSupported = canEnableSniffing({ protocol });
   /*
    * Wireguard (always a UDP listener) and Tunnel (dokodemo-door) expose no
@@ -317,6 +322,7 @@ export default function InboundFormModal({
    * picker and the per-network sub-forms are hidden.
    */
   const hasSelectableTransport =
+    !proxyInbound &&
     protocol !== Protocols.HYSTERIA &&
     protocol !== Protocols.MASQUE &&
     protocol !== Protocols.WIREGUARD &&
@@ -337,6 +343,7 @@ export default function InboundFormModal({
   const autoTagRef = useRef(true);
   const lastWrittenTagRef = useRef('');
   const realityWatchDraft = useRef<RealityWatchEntry | null>(null);
+  const editedInboundId = useRef<number | null>(null);
   const currentTagInput = (): InboundTagInput => ({
     port: typeof wPort === 'number' ? wPort : 0,
     nodeId: typeof wNodeId === 'number' ? wNodeId : null,
@@ -383,7 +390,7 @@ export default function InboundFormModal({
 
   const toggleSockopt = (on: boolean) => {
     if (on) {
-      setV('streamSettings.sockopt', SockoptStreamSettingsSchema.parse({}));
+      setV('streamSettings.sockopt', newSockoptSettings());
     } else {
       setV('streamSettings.sockopt', undefined);
     }
@@ -478,7 +485,9 @@ export default function InboundFormModal({
     methods.reset(initial);
     setFormSession((n) => n + 1);
     realityWatchDraft.current = null;
+    editedInboundId.current = mode === 'edit' && dbInbound ? dbInbound.id : null;
     savedInboundId.current = null;
+    setScanning(false);
     setScanResult(null);
     setActiveTab('basic');
     const initialTag = (initial.tag ?? '') as string;
@@ -589,6 +598,8 @@ export default function InboundFormModal({
         });
       } else if (next === Protocols.WIREGUARD || next === Protocols.TUNNEL) {
         setV('streamSettings', { security: 'none' });
+      } else if (isProxyInbound(next)) {
+        setV('streamSettings', { network: 'tcp', security: 'none', tcpSettings: {} });
       } else {
         const current = getV('streamSettings') as { network?: string } | undefined;
         if (current?.network === 'hysteria' || current?.network === 'masque' || !current?.network) {
@@ -601,6 +612,7 @@ export default function InboundFormModal({
   }, [mode, methods]);
 
   const saveValues = async () => {
+    if (isCurrentView?.() === false) return;
     // settings.fallbacks has no bound field; shouldUnregister=false keeps it from
     // the reset object. An edit sends no clients: the server keeps the stored ones.
     const values = methods.getValues() as InboundFormValues;
@@ -652,6 +664,7 @@ export default function InboundFormModal({
         existingId && clearFallbacks
           ? await HttpUtil.post(url, payload, { params: { clearFallbacks: true } })
           : await HttpUtil.post(url, payload);
+      if (isCurrentView?.() === false) return;
       if (msg?.success) {
         const obj = msg.obj as { id?: number; Id?: number } | null;
         const masterId = existingId ?? obj?.id ?? obj?.Id ?? 0;
@@ -664,6 +677,7 @@ export default function InboundFormModal({
         }
         const watch = realityWatchDraft.current;
         if (
+          isCurrentView?.() !== false &&
           mode === 'add' &&
           masterId &&
           parsed.data.streamSettings?.security === 'reality' &&
@@ -919,7 +933,7 @@ export default function InboundFormModal({
         />
       )}
 
-      {protocol === Protocols.TUIC && <TuicFields />}
+      {protocol === Protocols.TUIC && <TuicFields key={formSession} />}
 
       {protocol === Protocols.MASQUE && <MasqueSettingsFields />}
 
@@ -939,8 +953,11 @@ export default function InboundFormModal({
           saving={saving}
           selectedVlessAuth={selectedVlessAuth}
           vlessAuthKind={vlessAuthKind}
-          network={network}
-          security={security}
+          visionCapable={canEnableTlsFlow({
+            protocol,
+            settings: { decryption: vlessDecryption, encryption: vlessEncryption },
+            streamSettings: { network, security },
+          })}
           getNewVlessEnc={getNewVlessEnc}
           clearVlessEnc={clearVlessEnc}
         />
@@ -989,12 +1006,21 @@ export default function InboundFormModal({
     for (const k of ALL) {
       if (k !== `${next}Settings`) delete cleaned[k];
     }
-    if (next === 'xdrive') {
-      /* The core would read the inbound's TLS as the storage API's client TLS. */
+    const capability = {
+      protocol,
+      settings: { network: typeof wSsNetwork === 'string' ? wSsNetwork : undefined },
+      streamSettings: { network: next },
+    };
+    /* On XDRIVE the core would read the inbound's TLS as the storage API's client TLS. */
+    const keepsSecurity =
+      (cleaned.security === 'tls' && canEnableTls(capability)) ||
+      (cleaned.security === 'reality' && canEnableReality(capability));
+    if (!keepsSecurity) {
       cleaned.security = 'none';
       delete cleaned.tlsSettings;
       delete cleaned.realitySettings;
-    } else {
+    }
+    if (next !== 'xdrive') {
       delete cleaned.address;
       delete cleaned.port;
     }
@@ -1084,32 +1110,29 @@ export default function InboundFormModal({
       <SockoptForm toggleSockopt={toggleSockopt} network={network} />
 
       {/* Transport masks don't apply to tunnel (a transparent forwarder), so
-          its stream tab is just sockopt + TProxy. */}
-      {protocol !== Protocols.TUNNEL && (
-        <Controller
-          control={control}
-          name="streamSettings.finalmask"
-          render={({ field }) => (
-            <FinalMaskField
-              key={`${protocol}:${network}`}
-              value={field.value}
-              onChange={field.onChange}
-              network={network}
-              protocol={protocol}
-              side="server"
-            />
-          )}
-        />
+          its stream tab is just sockopt + TProxy. No proxy client applies one either. */}
+      {protocol !== Protocols.TUNNEL && !proxyInbound && (
+        <FormField name={['streamSettings', 'finalmask']} noStyle>
+          <FinalMaskField
+            key={`${protocol}:${network}`}
+            network={network}
+            protocol={protocol}
+            side="server"
+            onKcpMtu={(mtu) => setV('streamSettings.kcpSettings.mtu', mtu)}
+          />
+        </FormField>
       )}
     </>
   );
 
-  const tlsOk = canEnableTls({ protocol, streamSettings: { network, security } });
-  const realityOk = canEnableReality({
-    protocol,
-    settings: { network: typeof wSsNetwork === 'string' ? wSsNetwork : undefined },
-    streamSettings: { network, security },
-  });
+  const tlsOk = proxyInbound || canEnableTls({ protocol, streamSettings: { network, security } });
+  const realityOk =
+    !proxyInbound &&
+    canEnableReality({
+      protocol,
+      settings: { network: typeof wSsNetwork === 'string' ? wSsNetwork : undefined },
+      streamSettings: { network, security },
+    });
   const tlsOnly = protocol === Protocols.HYSTERIA || protocol === Protocols.MASQUE;
 
   const securityTab = (
@@ -1169,6 +1192,9 @@ export default function InboundFormModal({
             realityWatchDraft.current = entry;
           }}
           onWatchSwitched={(target, serverNames) => {
+            // A switch takes long enough to open another inbound before its reply arrives. The same
+            // one opened again still needs the reply: its form holds the old target.
+            if (dbInbound?.id !== editedInboundId.current) return;
             methods.setValue('streamSettings.realitySettings.target', target);
             methods.setValue('streamSettings.realitySettings.serverNames', serverNames);
             setScanResult(null);
